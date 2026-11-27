@@ -43,6 +43,7 @@ class NeuralGate(
     private var requestedQuietSamples = 0
     private var utteranceSamples = 0
     private var playingSince = -1L
+    override val kind: String get() = "neural"
     override var lastTrailingQuietMs: Long = 0L
         private set
 

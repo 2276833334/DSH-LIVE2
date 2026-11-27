@@ -63,6 +63,13 @@ final class CallHangUp extends SpeechAudioEvent {
   const CallHangUp();
 }
 
+/// Runtime native acoustic metadata emitted once capture starts.
+final class CallInfo extends SpeechAudioEvent {
+  const CallInfo({required this.echoCancelled, required this.gate});
+  final bool echoCancelled;
+  final String gate;
+}
+
 /// How long the person may pause before what they said counts as finished
 /// (通话设置 → 停顿多久算说完): 快 is how calls were before it was a choice.
 enum CallPause {
@@ -123,6 +130,10 @@ class SpeechAudio {
       'micLevel' => MicLevel(value()),
       'callError' => CallError('${args['reason']}'),
       'callHangUp' => const CallHangUp(),
+      'callInfo' => CallInfo(
+        echoCancelled: args['echoCancelled'] == true,
+        gate: args['gate'] is String ? args['gate'] as String : 'energy',
+      ),
       _ => null,
     };
     if (event != null && !_events.isClosed) _events.add(event);

@@ -71,6 +71,10 @@ class CallCapture(
     var echoCancelled = false
         private set
 
+    /** The active turn gate implementation ("neural" or "energy"). */
+    var gateKind = "energy"
+        private set
+
     val active get() = record != null
 
     @SuppressLint("MissingPermission") // SpeechPlugin checks RECORD_AUDIO first.
@@ -105,6 +109,7 @@ class CallCapture(
             }
         }
         val g = createGate(echoCancelled).also { it.pause = pause }
+        gateKind = g.kind
         val started = runCatching { r.startRecording() }.isSuccess && r.recordingState == AudioRecord.RECORDSTATE_RECORDING
         if (!started) {
             g.close()

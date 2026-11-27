@@ -131,6 +131,33 @@ class CallTurn {
   final bool cut;
 }
 
+/// Snapshot of one captured utterance and its recognition/routing outcome,
+/// emitted when opt-in acoustic debugging is enabled.
+@immutable
+class AcousticSample {
+  const AcousticSample({
+    required this.wav,
+    required this.durationMs,
+    required this.speechMs,
+    required this.echoCancelled,
+    required this.gateKind,
+    required this.speaker,
+    required this.liveCaption,
+    required this.rawText,
+    required this.action,
+  });
+
+  final Uint8List wav;
+  final int durationMs;
+  final int? speechMs;
+  final bool? echoCancelled;
+  final String? gateKind;
+  final bool speaker;
+  final String liveCaption;
+  final String rawText;
+  final String action;
+}
+
 class VoiceCallController extends ChangeNotifier {
   VoiceCallController({
     required this.audio,
@@ -144,6 +171,7 @@ class VoiceCallController extends ChangeNotifier {
     this.confirmAfter,
     this.cueAfter = const Duration(milliseconds: 1200),
     this.tuning = const VoiceTuning(),
+    this.onAcousticSample,
   });
 
   /// Talking on over her this long is taking the turn, whatever the words:
@@ -187,6 +215,9 @@ class VoiceCallController extends ChangeNotifier {
   /// Plays the soft "still thinking" sound.
   final Future<void> Function()? thinkingCue;
 
+  /// Optional opt-in callback receiving captured WAV + metadata for offline analysis.
+  final Future<void> Function(AcousticSample sample)? onAcousticSample;
+
   final SpeechAudio audio;
   final CallConversation conversation;
 
@@ -211,6 +242,15 @@ class VoiceCallController extends ChangeNotifier {
   /// The microphone is being asked for: the dialog may pause the app.
   bool get asking => _asking;
   bool _asking = false;
+
+  bool? _echoCancelled;
+  String? _gateKind;
+
+  /// Platform AEC status reported by native capture, null until reported.
+  bool? get echoCancelled => _echoCancelled;
+
+  /// Active native VAD/turn gate kind ("neural" or "energy"), null until reported.
+  String? get gateKind => _gateKind;
 
   CallPhase _phase = CallPhase.starting;
   CallEnd? _ended;
@@ -516,6 +556,8 @@ class VoiceCallController extends ChangeNotifier {
     // A controller started again reads this call's positions only.
     _heldMs = null;
     _cutMs = null;
+    _echoCancelled = null;
+    _gateKind = null;
     unawaited(const DiagnosticsChannel().recordVoiceStage('call_started'));
     _replySub = conversation.replies.listen(_onReply);
     if (tasks case final task?) _taskSub = task.announcements.listen(_onTaskWord);
@@ -638,9 +680,14 @@ class VoiceCallController extends ChangeNotifier {
         // Finished before the deadline: the words decide.
         _overTimer?.cancel();
         // The live words stand in until the recognizer's come back.
+        final liveCaption = _live;
         if (_live.isNotEmpty) _heard = _live;
         _live = '';
-        unawaited(_recognize(wav, duration, speechDuration: speechDuration));
+        unawaited(_recognize(wav, duration, speechDuration: speechDuration, liveCaption: liveCaption));
+      case CallInfo(:final echoCancelled, :final gate):
+        _echoCancelled = echoCancelled;
+        _gateKind = gate;
+        notifyListeners();
       case CallError():
         _end(CallEnd.failed);
       case CallHangUp():
@@ -653,7 +700,39 @@ class VoiceCallController extends ChangeNotifier {
     }
   }
 
-  Future<void> _recognize(Uint8List wav, Duration duration, {Duration? speechDuration}) async {
+  void _emitSample(
+    Uint8List wav,
+    Duration duration,
+    Duration? speechDuration,
+    String liveCaption,
+    String rawText,
+    String action,
+  ) {
+    final hook = onAcousticSample;
+    if (hook == null) return;
+    unawaited(
+      hook(
+        AcousticSample(
+          wav: wav,
+          durationMs: duration.inMilliseconds,
+          speechMs: speechDuration?.inMilliseconds,
+          echoCancelled: _echoCancelled,
+          gateKind: _gateKind,
+          speaker: _speaker,
+          liveCaption: liveCaption,
+          rawText: rawText,
+          action: action,
+        ),
+      ).catchError((Object _) {}),
+    );
+  }
+
+  Future<void> _recognize(
+    Uint8List wav,
+    Duration duration, {
+    Duration? speechDuration,
+    String liveCaption = '',
+  }) async {
     final cloud = _cloud;
     if (cloud == null || _muted) return;
     // Said over her (she may already have stopped, if they talked on).
@@ -661,6 +740,7 @@ class VoiceCallController extends ChangeNotifier {
     // Too short to be words (a cough, a knock), measured on net speech duration when available.
     final activeDuration = speechDuration ?? duration;
     if (activeDuration < const Duration(milliseconds: 350)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'cough_skip');
       if (_over) {
         // Too short to be words: noise, so the reading goes on (§_carryOn).
         _carryOn(resume: true);
@@ -679,6 +759,7 @@ class VoiceCallController extends ChangeNotifier {
       unawaited(const DiagnosticsChannel().recordVoiceStage('recognized', backend: 'cloud'));
     } catch (error) {
       unawaited(const DiagnosticsChannel().recordVoiceStage('failed', backend: 'cloud'));
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'asr_error');
       if (_phase == CallPhase.ended || mine != _recognizing) return;
       if (_over) {
         // Could not make it out: she carries on.
@@ -695,6 +776,7 @@ class VoiceCallController extends ChangeNotifier {
     // the words on as a message — and kept even when the reading happened to
     // finish while they were being made out.
     if (stopReading(text, tuning: tuning) && (over || _out != null || !_replyDone)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'hush');
       _hushReading();
       return;
     }
@@ -703,11 +785,13 @@ class VoiceCallController extends ChangeNotifier {
     // interrupted, and the rest is read from where the reading stopped, so
     // neither what was queued behind it nor what arrived meanwhile is skipped.
     if (_over && asksResume(text)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'resume');
       _carryOn(resume: true);
       return;
     }
     final taken = over ? overWords(text, tuning: tuning) : OverWords.speech;
     if (taken == OverWords.backchannel && _over) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'backchannel');
       _carryOn(resume: true);
       return;
     }
@@ -720,6 +804,7 @@ class VoiceCallController extends ChangeNotifier {
     // reply that has already been read and a call without the realtime mode are
     // untouched.
     if (taken == OverWords.speech && _over && text.trim().isNotEmpty && !_takingTurn(text)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'echo');
       _carryOn(resume: true);
       return;
     }
@@ -727,16 +812,19 @@ class VoiceCallController extends ChangeNotifier {
     // task's, never the chat's. Judged before [_cutIn], which would end the
     // conversation's turn — the task is not that turn, and it keeps running.
     if (taken == OverWords.speech && text.trim().isNotEmpty && (tasks?.handles(text) ?? false)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'task');
       await _takeTask(text);
       return;
     }
     if (_over) _cutIn();
     if (taken != OverWords.speech || text.trim().isEmpty) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, taken == OverWords.stop ? 'stop' : 'empty');
       // 停, agreement after she stopped, or nothing at all: nothing to send (where
       // she was cut off still goes with the next message).
       _set(_out == null ? CallPhase.listening : CallPhase.speaking);
       return;
     }
+    _emitSample(wav, duration, speechDuration, liveCaption, text, 'chat');
     _heard = text.trim();
     _turns.add(CallTurn(_heard));
     _chatTurn = _turns.length - 1;
@@ -1423,6 +1511,8 @@ class VoiceCallController extends ChangeNotifier {
     _cueTimer?.cancel();
     _heldMs = null;
     _cutMs = null;
+    _echoCancelled = null;
+    _gateKind = null;
     _taskQueue.clear();
     _pendingProgress = null;
     _stopVoice();

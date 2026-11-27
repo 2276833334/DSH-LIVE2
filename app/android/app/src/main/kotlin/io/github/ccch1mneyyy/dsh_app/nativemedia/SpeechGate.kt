@@ -25,6 +25,7 @@ class SpeechGate(
     private var quietMs = 0L
     private var speaking = false
     private var playingSince = -1L
+    override val kind: String get() = "energy"
     override var lastTrailingQuietMs: Long = 0L
         private set
 

@@ -144,6 +144,7 @@ class CallSettings {
     this.visual = CallVisual.glass,
     this.pause = CallPause.normal,
     this.phase3Realtime = false,
+    this.acousticCapture = false,
   });
 
   /// Speaking over her stops her (else what is said while she talks is ignored).
@@ -175,6 +176,9 @@ class CallSettings {
   /// way.
   final bool phase3Realtime;
 
+  /// Opt-in debug hook: save captured WAV utterances and JSONL metadata locally.
+  final bool acousticCapture;
+
   CallSettings copyWith({
     bool? bargeIn,
     bool? spoken,
@@ -185,6 +189,7 @@ class CallSettings {
     CallVisual? visual,
     CallPause? pause,
     bool? phase3Realtime,
+    bool? acousticCapture,
   }) => CallSettings(
     bargeIn: bargeIn ?? this.bargeIn,
     spoken: spoken ?? this.spoken,
@@ -195,6 +200,7 @@ class CallSettings {
     visual: visual ?? this.visual,
     pause: pause ?? this.pause,
     phase3Realtime: phase3Realtime ?? this.phase3Realtime,
+    acousticCapture: acousticCapture ?? this.acousticCapture,
   );
 }
 
@@ -226,6 +232,7 @@ class CallSettingsController extends Notifier<CallSettings> {
         // Only true when the saved settings say so: absent or unreadable is off,
         // which is phase 2's call.
         phase3Realtime: json['phase3Realtime'] == true,
+        acousticCapture: json['acousticCapture'] == true,
       );
     } on Object {
       // Defaults for this run: 三期 off among them.
@@ -267,6 +274,7 @@ class CallSettingsController extends Notifier<CallSettings> {
         'visual': next.visual.name,
         'pause': next.pause.name,
         'phase3Realtime': next.phase3Realtime,
+        'acousticCapture': next.acousticCapture,
       }),
     );
   }

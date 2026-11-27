@@ -14,10 +14,13 @@
 // the rest here.
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ValueChanged;
 import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../../../companion/companion_voice.dart';
 import '../../../companion/companion_voice_source.dart';
@@ -83,6 +86,7 @@ class VoiceCallSession {
           await playThinkingCue(_audio);
         }
       },
+      onAcousticSample: _saveAcousticSample,
     )..addListener(_changed);
     // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
     // The container, not a page: a page may be gone while these answer.
@@ -170,6 +174,33 @@ class VoiceCallSession {
   bool _started = false;
   bool _disposed = false;
   int _settling = 0;
+  bool _acousticCapture = false;
+  int _sampleSeq = 0;
+
+  Future<void> _saveAcousticSample(AcousticSample sample) async {
+    if (!_acousticCapture || _disposed) return;
+    final support = await getApplicationSupportDirectory();
+    final dir = Directory('${support.path}/voice_debug');
+    await dir.create(recursive: true);
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final seq = ++_sampleSeq;
+    final wavName = '${ts}_$seq.wav';
+    await File('${dir.path}/$wavName').writeAsBytes(sample.wav, flush: true);
+    final record = {
+      'sample_id': '${ts}_$seq',
+      'wav': wavName,
+      'durationMs': sample.durationMs,
+      'speechMs': sample.speechMs,
+      'echoCancelled': sample.echoCancelled,
+      'gate': sample.gateKind,
+      'routeOut': sample.speaker ? 'speaker' : 'earpiece',
+      'liveCaption': sample.liveCaption,
+      'rawText': sample.rawText,
+      'action': sample.action,
+      'ts': DateTime.now().toIso8601String(),
+    };
+    await File('${dir.path}/samples.jsonl').writeAsString('${jsonEncode(record)}\n', mode: FileMode.append);
+  }
 
   /// The call as it starts: once, however many pages show it.
   Future<void> start() async {
@@ -181,6 +212,7 @@ class VoiceCallSession {
     final saved = await _container.read(callSettingsProvider.notifier).ready();
     // Hung up while they were loading: nothing of this call starts.
     if (_disposed) return;
+    _acousticCapture = saved.acousticCapture;
     _call.tuning = VoiceTuning(enabled: _isAndroid && saved.phase3Realtime);
     final pcm = _container.read(streamingPcmCaptureProvider);
     final asr = _container.read(streamingAsrProvider);
@@ -319,6 +351,9 @@ class VoiceCallSessions {
 
   final ProviderContainer _container;
   VoiceCallSession? _live;
+
+  /// The active call session, if any.
+  VoiceCallSession? get current => _live;
 
   /// The call with [conversation], started if this is the first page to ask.
   VoiceCallSession open(CallConversation conversation) {

@@ -204,6 +204,39 @@ void main() {
     expect(call.reply, '任务做完了：营业到十点。');
     call.hangUp();
   });
+
+  test('CallInfo updates telemetry and onAcousticSample records utterance metadata', () async {
+    final samples = <AcousticSample>[];
+    final audio = FakeAudio();
+    final cloud = FakeCloud('打开官网');
+    final conversation = FakeConversation();
+    final call = VoiceCallController(
+      audio: audio,
+      conversation: conversation,
+      recognizer: () async => cloud,
+      voice: FakeOut.new,
+      choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.quick),
+      onAcousticSample: (s) async => samples.add(s),
+    );
+    await call.start();
+    audio.emit(const CallInfo(echoCancelled: true, gate: 'neural'));
+    expect(call.echoCancelled, isTrue);
+    expect(call.gateKind, 'neural');
+
+    audio.emit(const SpeechStart(over: false));
+    call.live('打开');
+    audio.emit(Utterance(_RealOutRig.wav, const Duration(milliseconds: 950), speechDuration: const Duration(milliseconds: 420)));
+    await pumpEventQueue();
+
+    expect(samples, hasLength(1));
+    expect(samples.single.echoCancelled, isTrue);
+    expect(samples.single.gateKind, 'neural');
+    expect(samples.single.speechMs, 420);
+    expect(samples.single.liveCaption, '打开');
+    expect(samples.single.rawText, '打开官网');
+    expect(samples.single.action, 'chat');
+    call.hangUp();
+  });
 }
 
 class _RealTaskConversation extends FakeConversation implements CallTaskSource, CallTaskRunner {

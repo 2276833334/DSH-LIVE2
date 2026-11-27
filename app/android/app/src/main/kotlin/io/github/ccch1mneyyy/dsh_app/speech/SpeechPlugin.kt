@@ -344,6 +344,7 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
         capture = c
         keepScreenOn(true)
         syncPlaying()
+        send("callInfo", "echoCancelled" to c.echoCancelled, "gate" to c.gateKind)
         return "ok"
     }
 

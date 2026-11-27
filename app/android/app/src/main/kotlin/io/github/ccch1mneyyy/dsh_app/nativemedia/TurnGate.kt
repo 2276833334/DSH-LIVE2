@@ -7,6 +7,7 @@ interface TurnGate : AutoCloseable {
 
     /** How long a pause ends the turn; may change between frames. */
     var pause: TurnPause
+    val kind: String get() = "energy"
     val lastTrailingQuietMs: Long get() = 0L
     fun reset() {}
     override fun close() {}

@@ -21,6 +21,7 @@ import '../../../speech/speech_audio.dart';
 import '../../../speech/speech_settings.dart';
 import '../../../state/android_features.dart' show operatingSystemProvider;
 import '../../../state/voice_settings.dart';
+import 'voice_call_session.dart';
 import '../../common/app_sheet.dart';
 import '../../companion/companion_stage.dart';
 import '../../companion/companion_voice_page.dart';
@@ -209,6 +210,9 @@ class _BackdropChooserState extends ConsumerState<_BackdropChooser> {
   Future<void> _setPhase3(bool on) =>
       ref.read(callSettingsProvider.notifier).edit((saved) => saved.copyWith(phase3Realtime: on));
 
+  Future<void> _setAcousticCapture(bool on) =>
+      ref.read(callSettingsProvider.notifier).edit((saved) => saved.copyWith(acousticCapture: on));
+
   Future<void> _pick(CallSettings now) async {
     setState(() {
       _picking = true;
@@ -373,8 +377,23 @@ class _BackdropChooserState extends ConsumerState<_BackdropChooser> {
                     value: settings.phase3Realtime,
                     onChanged: (on) => unawaited(_setPhase3(on)),
                   ),
+                  SettingsSwitchTile(
+                    key: const ValueKey('call-acoustic-capture'),
+                    title: _acousticCaptureTitle(context),
+                    subtitle: _acousticCaptureSubtitle(context),
+                    value: settings.acousticCapture,
+                    onChanged: (on) => unawaited(_setAcousticCapture(on)),
+                  ),
                 ],
               ),
+              if (_telemetryLine(context, ref) case final telemetry?) ...[
+                const SizedBox(height: 8),
+                Text(
+                  telemetry,
+                  key: const ValueKey('call-acoustic-telemetry'),
+                  style: theme.textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
+                ),
+              ],
             ],
           ],
         ],
@@ -522,6 +541,23 @@ String _phase3Title(BuildContext context) =>
 
 String _phase3Subtitle(BuildContext context) =>
     Localizations.localeOf(context).languageCode == 'en' ? 'Applies from the next call' : '下一通通话生效';
+
+String _acousticCaptureTitle(BuildContext context) =>
+    Localizations.localeOf(context).languageCode == 'en' ? 'Acoustic debug WAV capture' : '声学排障录音留档';
+
+String _acousticCaptureSubtitle(BuildContext context) => Localizations.localeOf(context).languageCode == 'en'
+    ? 'Save WAV & JSONL samples locally (next call)'
+    : '本地保存通话音频与识别样本（下一通生效）';
+
+String? _telemetryLine(BuildContext context, WidgetRef ref) {
+  final session = ref.read(voiceCallSessionsProvider).current;
+  if (session == null) return null;
+  final call = session.call;
+  final aec = call.echoCancelled == null ? '—' : (call.echoCancelled! ? 'on' : 'off');
+  final gate = call.gateKind ?? '—';
+  final live = call.liveCaptionsAvailable ? 'ready' : 'off';
+  return 'AEC: $aec · Gate: $gate · Live ASR: $live';
+}
 
 /// 快 / 适中 / 耐心, for 停顿多久算说完 here and in the settings.
 List<PillSegment<CallPause>> callPauseSegments(L10n l10n) => [
