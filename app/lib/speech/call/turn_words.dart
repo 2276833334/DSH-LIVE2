@@ -1,0 +1,141 @@
+// What a few words said over the voice mean: the ones that only keep the
+// conversation company (嗯、对、好的 — they should not stop her), the ones that
+// stop her (停、等一下), the ones that stop only the reading (别念了、停止播报 —
+// the turn goes on behind her), and anything else, which is the person taking
+// the turn.
+//
+// Two more belong to a phone task the call is following (browser_call_task.dart):
+// 查到哪了 asks it for progress, 别做了 asks it to stop. Both are about that
+// task, not about the conversation's turn.
+//
+// The lists themselves live with the rest of the call's parameters in
+// voice_tuning.dart: every function here takes an optional [VoiceTuning] and
+// judges by it, and an off tuning answers the phase-2 defaults, so a plain
+// overWords(text) is exactly what it always was. Only the normalisation below
+// (lower case, punctuation and spaces dropped) is this file's own.
+//
+// Practice from voice agents (火山 RTC, Vapi's acknowledgement phrases, LiveKit's
+// false-interruption handling); the word lists are this app's own.
+
+import 'voice_tuning.dart';
+
+/// How words spoken over the voice are taken.
+enum OverWords {
+  /// Agreement or a sound: she goes on.
+  backchannel,
+
+  /// "Stop": she stops, and nothing is sent.
+  stop,
+
+  /// The person takes the turn: she stops, and what they said is the next message.
+  speech,
+}
+
+final _noise = RegExp(r'[^\p{L}\p{N} ]', unicode: true);
+
+/// [text] (recognized) taken as said over the voice, by [tuning] — or, when it
+/// is off, by phase 2's words.
+OverWords overWords(String text, {VoiceTuning tuning = const VoiceTuning()}) {
+  final active = tuning.active;
+  final plain = text.toLowerCase().replaceAll(_noise, '').trim();
+  if (plain.isEmpty) return OverWords.backchannel;
+  final tight = plain.replaceAll(' ', '');
+  if (active.stop.contains(tight) || active.stop.contains(plain)) return OverWords.stop;
+  // Made only of agreement sounds, in any run: 嗯嗯、对对对、好的好的、ok ok.
+  var rest = tight;
+  while (rest.isNotEmpty) {
+    final word = active.backchannel.map((w) => w.replaceAll(' ', '')).where(rest.startsWith).firstOrNull;
+    if (word == null) return OverWords.speech;
+    rest = rest.substring(word.length);
+  }
+  return OverWords.backchannel;
+}
+
+/// [text] (recognized) asks how the phone task is doing (查到哪了).
+bool asksTaskProgress(String text, {VoiceTuning tuning = const VoiceTuning()}) {
+  final active = tuning.active;
+  final plain = text.toLowerCase().replaceAll(_noise, '').trim();
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+  return active.progress.contains(tight) || active.progress.contains(plain);
+}
+
+/// [text] (recognized) asks the phone task to stop (别做了、取消任务).
+bool cancelsTask(String text, {VoiceTuning tuning = const VoiceTuning()}) {
+  final active = tuning.active;
+  final plain = text.toLowerCase().replaceAll(_noise, '').trim();
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+  return active.cancelTask.contains(tight) || active.cancelTask.contains(plain);
+}
+
+// 四期: 继续 asks her to take the reading up again where it stopped. Kept out
+// of the agreement list on purpose: it is an instruction about this reading, and
+// what follows it is the rest of the reply, never a message of its own.
+const _resumeWords = ['继续', '接着念', '继续念', 'continue'];
+
+/// [text] (recognized) asks her to take the reading up again from where it
+/// stopped (继续). Not a turn of its own: nothing is interrupted and nothing is
+/// sent — it only says that the rest of the reply is wanted.
+bool asksResume(String text) {
+  final plain = text.toLowerCase().replaceAll(_noise, '').trim();
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+  return _resumeWords.contains(tight) || _resumeWords.contains(plain);
+}
+
+// 四期: how much of a sentence has to be there before the words can be her own
+// reading come back rather than the person's. Six runes, after the punctuation
+// and spaces are dropped: long enough that an ordinary request is not mistaken
+// for her sentence, short enough that a real echo of it is caught. Practice from
+// voice agents' "is this the user talking, or the room?" heuristics; the number
+// is this app's own.
+const _echoRunes = 6;
+
+/// The text her reading is about: the reply, or — before any of it has arrived —
+/// what has been said of it so far. Empty when there is nothing of hers to
+/// repeat, and then nothing can be an echo of it.
+String readingText(String reply, String said) {
+  final full = reply.trim();
+  return full.isNotEmpty ? full : said.trim();
+}
+
+/// [text] (recognized) is [reading] coming back — her own voice through the
+/// loudspeaker, or the person repeating a piece of her sentence and nothing else
+/// — instead of something the person is asking for.
+///
+/// Judged on the letters and digits alone (punctuation and spacing dropped, both
+/// sides lower-cased), and on the whole of what was said: the input has to sit
+/// inside her reading, from its first rune to its last. A shared run of a few
+/// runes proves nothing — 换个、等等、停 appear in ordinary requests and in her
+/// sentences alike — while a sentence that carries a piece of her reading *and*
+/// asks for something of its own is not an echo either: the person's own words
+/// are outside her reading, so the whole of it is not inside. That sentence is
+/// handled as what it is, a request (with a stop word in it or not).
+///
+/// Nothing of hers to repeat (an empty [reading]) answers false, and a repeat
+/// shorter than [_echoRunes] counts only when it is her reading word for word.
+bool echoesReading(String text, String reading) {
+  final said = text.toLowerCase().replaceAll(_noise, '').replaceAll(' ', '');
+  final her = reading.toLowerCase().replaceAll(_noise, '').replaceAll(' ', '');
+  if (said.isEmpty || her.isEmpty) return false;
+  if (said.length < _echoRunes || her.length < _echoRunes) {
+    // Too short to be told apart from an ordinary word: only a repeat word for
+    // word is hers.
+    return said == her;
+  }
+  // The whole of it sits in her reading: every rune of it is hers, so nothing of
+  // it is the person's.
+  return her.contains(said);
+}
+
+/// [text] (recognized) asks her to stop reading this reply aloud — 别念了、
+/// 停止播报 — without taking the turn: she stops, the reply goes on in the
+/// conversation, nothing is interrupted, and nothing is sent.
+bool stopReading(String text, {VoiceTuning tuning = const VoiceTuning()}) {
+  final active = tuning.active;
+  final plain = text.toLowerCase().replaceAll(_noise, '').trim();
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+  return active.hush.contains(tight) || active.hush.contains(plain);
+}

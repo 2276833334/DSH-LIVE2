@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 语音通话的前台服务（speech/VoiceCallService.kt）：常驻通知与挂断键。不含通话内容。 -->
+<resources>
+    <string name="voice_call_channel">语音通话</string>
+    <string name="voice_call_channel_description">通话在后台使用麦克风时显示</string>
+    <string name="voice_call_ongoing">语音通话进行中</string>
+    <string name="voice_call_microphone">正在使用麦克风</string>
+    <string name="voice_call_hang_up">挂断</string>
+</resources>

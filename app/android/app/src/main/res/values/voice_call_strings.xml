@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The voice call's foreground service (speech/VoiceCallService.kt): its ongoing notification and
+     the hang-up key. Nothing of the conversation is in it. -->
+<resources>
+    <string name="voice_call_channel">Voice call</string>
+    <string name="voice_call_channel_description">Shown while a call keeps the microphone in the background</string>
+    <string name="voice_call_ongoing">Voice call in progress</string>
+    <string name="voice_call_microphone">Microphone in use</string>
+    <string name="voice_call_hang_up">Hang up</string>
+</resources>
