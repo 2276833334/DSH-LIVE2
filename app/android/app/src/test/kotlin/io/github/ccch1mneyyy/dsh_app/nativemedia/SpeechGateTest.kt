@@ -27,6 +27,7 @@ class SpeechGateTest {
         // A second of quiet does (适中).
         assertEquals(emptyList<Edge>(), g.feed(-62.0, 49))
         assertEquals(listOf(Edge.END), g.feed(-62.0, 1))
+        assertEquals(TurnPause.NORMAL.hangoverMs.toLong(), g.lastTrailingQuietMs)
     }
 
     @Test fun quickAndPatientEndSoonerAndLater() {

@@ -55,6 +55,7 @@ import '../../state/hosts_state.dart';
 import '../../state/phone_state.dart';
 import '../../state/sessions_state.dart';
 import 'turn_words.dart';
+import 'voice_tuning.dart';
 
 /// A conversation that also follows one phone task. Kept apart from
 /// [CallConversation] as an optional capability: a conversation without it (a
@@ -162,6 +163,11 @@ abstract interface class CallTaskStateSource {
 
   /// The same value, changing with the task — read-only for its listeners.
   ValueListenable<CallTaskState?> get taskStates;
+}
+
+/// Optional tuning seam so custom [VoiceTuning] word lists reach task intent matching.
+abstract interface class CallTaskTuning {
+  set tuning(VoiceTuning value);
 }
 
 /// The spoken halves of a sentence about a public page (查、搜索、看一下) and the
@@ -802,13 +808,17 @@ class BrowserTaskTracker {
 
 /// The call's own side of one phone task: a session per task, one request in
 /// it, 手机操控's stop by number, and answers taken from the real state.
-class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTaskStateSource {
+class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTaskStateSource, CallTaskTuning {
   BrowserCallTaskRunner(this._container, {this.cancelWait = const Duration(seconds: 15)}) {
     _tracker.say = _announce;
     _tracker.sayProgress = _announceProgress;
   }
 
   final ProviderContainer _container;
+  VoiceTuning _tuning = const VoiceTuning();
+
+  @override
+  set tuning(VoiceTuning value) => _tuning = value;
 
   /// How long 取消 may claim 正在取消 before it says nothing confirmed it.
   final Duration cancelWait;
@@ -886,7 +896,7 @@ class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTas
     // still running it is answered here (the task is busy), never sent on as
     // an ordinary message that could start a second operation.
     if (browserTaskRequest(text) != null) return true;
-    if (asksTaskProgress(text) || cancelsTask(text)) return _tracker.busy;
+    if (asksTaskProgress(text, tuning: _tuning) || cancelsTask(text, tuning: _tuning)) return _tracker.busy;
     return false;
   }
 
@@ -901,7 +911,7 @@ class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTas
       unawaited(_submit(request));
       return request.opening;
     }
-    if (cancelsTask(text)) {
+    if (cancelsTask(text, tuning: _tuning)) {
       if (!_tracker.busy) return null;
       // Asked again while it is being stopped: the same request, no second one.
       if (_tracker.cancelling) return '正在取消。';

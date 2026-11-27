@@ -35,7 +35,7 @@ class CallCapture(
 ) {
     interface Listener {
         fun onSpeechStart(overPlayback: Boolean)
-        fun onUtterance(wav: ByteArray, ms: Int)
+        fun onUtterance(wav: ByteArray, ms: Int, speechMs: Int = ms)
         fun onLevel(value: Double)
         fun onError(reason: String)
     }
@@ -50,8 +50,11 @@ class CallCapture(
     @Volatile private var pcmEpoch = 0
     @Volatile var muted = false
         set(value) {
-            if (field != value) pcmEpoch++
-            field = value
+            if (field != value) {
+                pcmEpoch++
+                field = value
+                if (running) StreamingPcm.notifyReset("call", if (value) "muted" else "resumed")
+            }
         }
     @Volatile var bargeIn = true
 
@@ -130,6 +133,7 @@ class CallCapture(
         val preroll = ArrayDeque<ShortArray>()
         var utterance: ByteArrayOutputStream? = null
         var utteranceFrames = 0
+        var utterancePrerollMs = 0L
         var filled = 0
         var pcmTap: StreamingPcm.Tap? = null
         var frameEpoch = 0
@@ -177,17 +181,21 @@ class CallCapture(
                         append(out, frame)
                         utterance = out
                         utteranceFrames = preroll.size + 1
+                        utterancePrerollMs = preroll.size * SpeechGate.FRAME_MS
                         post(mine) { listener.onSpeechStart(overPlayback) }
                     }
                     current != null -> {
                         append(current, frame)
                         utteranceFrames++
                         if (edge == SpeechGate.Edge.END || utteranceFrames * SpeechGate.FRAME_MS >= MAX_MS) {
+                            val quietMs = if (edge == SpeechGate.Edge.END) synchronized(g) { g.lastTrailingQuietMs } else 0L
                             if (edge != SpeechGate.Edge.END) synchronized(g) { g.reset() }
                             utterance = null
                             val ms = (utteranceFrames * SpeechGate.FRAME_MS).toInt()
+                            val speechMs = (ms - utterancePrerollMs - quietMs).coerceAtLeast(0L).toInt()
                             val wav = wav(current.toByteArray())
-                            post(mine) { listener.onUtterance(wav, ms) }
+                            post(mine) { listener.onUtterance(wav, ms, speechMs) }
+                            if (!muted) StreamingPcm.notifyReset("call", "resumed")
                         }
                     }
                 }

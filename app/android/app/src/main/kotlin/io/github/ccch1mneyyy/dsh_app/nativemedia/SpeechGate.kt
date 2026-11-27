@@ -25,6 +25,8 @@ class SpeechGate(
     private var quietMs = 0L
     private var speaking = false
     private var playingSince = -1L
+    override var lastTrailingQuietMs: Long = 0L
+        private set
 
     /** The app is playing a clip (or stopped playing one) at [nowMs]. */
     override fun setPlaying(on: Boolean, nowMs: Long) {
@@ -39,6 +41,7 @@ class SpeechGate(
     override fun reset() {
         loud = 0
         quietMs = 0
+        lastTrailingQuietMs = 0L
         speaking = false
     }
 
@@ -70,6 +73,7 @@ class SpeechGate(
             quietMs += FRAME_MS
             if (quietMs >= pause.hangoverMs) {
                 speaking = false
+                lastTrailingQuietMs = quietMs
                 quietMs = 0
                 return Edge.END
             }

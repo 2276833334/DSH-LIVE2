@@ -126,7 +126,50 @@ bool echoesReading(String text, String reading) {
   }
   // The whole of it sits in her reading: every rune of it is hers, so nothing of
   // it is the person's.
-  return her.contains(said);
+  if (her.contains(said)) return true;
+  if (said.length > her.length + 1) return false;
+  final maxEdits = said.length >= 16 ? 2 : 1;
+  return _containsFuzzy(her, said, maxEdits);
+}
+
+bool _containsFuzzy(String her, String said, int maxEdits) {
+  final n = said.length;
+  final minWin = (n - maxEdits).clamp(1, her.length);
+  final maxWin = (n + maxEdits).clamp(minWin, her.length);
+  for (var win = minWin; win <= maxWin; win++) {
+    for (var start = 0; start + win <= her.length; start++) {
+      if (_boundedEditDistance(said, her, start, win, maxEdits) <= maxEdits) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+int _boundedEditDistance(String a, String b, int bStart, int bLen, int maxEdits) {
+  final m = a.length;
+  if ((m - bLen).abs() > maxEdits) return maxEdits + 1;
+  var prev = List<int>.generate(bLen + 1, (j) => j);
+  var curr = List<int>.filled(bLen + 1, 0);
+  for (var i = 1; i <= m; i++) {
+    curr[0] = i;
+    var rowMin = curr[0];
+    final ca = a.codeUnitAt(i - 1);
+    for (var j = 1; j <= bLen; j++) {
+      final cost = ca == b.codeUnitAt(bStart + j - 1) ? 0 : 1;
+      final del = prev[j] + 1;
+      final ins = curr[j - 1] + 1;
+      final sub = prev[j - 1] + cost;
+      final best = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+      curr[j] = best;
+      if (best < rowMin) rowMin = best;
+    }
+    if (rowMin > maxEdits) return maxEdits + 1;
+    final tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[bLen];
 }
 
 /// [text] (recognized) asks her to stop reading this reply aloud — 别念了、

@@ -64,7 +64,7 @@ class LiveWords {
       // A frame that lands while it stops is simply not heard.
       _frames = _pcm.frames.listen((frame) => unawaited(_feed(frame)),
         onError: _model.isSystem ? _failed : null);
-      if (_model.isSystem) _resets = _pcm.resets.listen(_resetCaption);
+      _resets = _pcm.resets.listen(_resetCaption);
       await _pcm.start(_source);
       if (_stopped) return await _release();
       if (_model.isSystem && !_ownsSystem) throw StateError('LiveWords was replaced');
@@ -100,7 +100,17 @@ class LiveWords {
   }
 
   void _resetCaption(StreamingPcmReset reason) {
-    if (_stopped || !_ownsSystem) return;
+    if (_stopped) return;
+    if (!_model.isSystem) {
+      _onWords('');
+      if (reason == StreamingPcmReset.stopped) {
+        unawaited(stop().catchError((Object _) {}));
+      } else {
+        unawaited(_asr.reset().catchError((Object _) {}));
+      }
+      return;
+    }
+    if (!_ownsSystem) return;
     final reset = ++_reset;
     _paused = true;
     _onWords('');
@@ -146,10 +156,13 @@ class LiveWords {
     }
     final frames = _frames;
     final events = _events;
+    final resets = _resets;
     _frames = null;
     _events = null;
+    _resets = null;
     await _pcm.stop();
     await frames?.cancel();
+    await resets?.cancel();
     await _asr.stop(finalize: false);
     await events?.cancel();
   }

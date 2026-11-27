@@ -127,6 +127,7 @@ class NeuralGateTest {
             assertEquals(1000f / 32768f, c.turn.input[128000 - 3200 - 1], 0f)
             assertEquals(0f, c.turn.input.last(), 0f)
             assertEquals(listOf(Edge.END), c.feed(0.1f, 1, 0))
+            assertEquals(200L, c.gate.lastTrailingQuietMs)
             assertEquals(emptyList<Edge>(), c.feed(0.1f, 20, 0))
         }
     }

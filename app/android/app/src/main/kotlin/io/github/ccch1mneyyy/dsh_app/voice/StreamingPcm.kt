@@ -2,11 +2,21 @@ package io.github.ccch1mneyyy.dsh_app.voice
 
 /** One explicitly enabled tap; neither capture allocates event bytes while it is off. */
 object StreamingPcm {
-    class Tap(val source: String, val id: Long, val send: (Tap, ByteArray, () -> Boolean) -> Unit)
+    class Tap(
+        val source: String,
+        val id: Long,
+        val send: (Tap, ByteArray, () -> Boolean) -> Unit,
+        val reset: ((Tap, String) -> Unit)? = null,
+    )
     @Volatile private var tap: Tap? = null
 
-    fun enable(source: String, id: Long, send: (Tap, ByteArray, () -> Boolean) -> Unit) {
-        tap = Tap(source, id, send)
+    fun enable(
+        source: String,
+        id: Long,
+        reset: ((Tap, String) -> Unit)? = null,
+        send: (Tap, ByteArray, () -> Boolean) -> Unit,
+    ) {
+        tap = Tap(source, id, send, reset)
     }
 
     fun disable(id: Long? = null) {
@@ -15,6 +25,11 @@ object StreamingPcm {
 
     fun current(source: String): Tap? = tap?.takeIf { it.source == source }
     fun current(value: Tap): Boolean = tap === value
+
+    fun notifyReset(source: String, reason: String) {
+        val current = tap?.takeIf { it.source == source } ?: return
+        current.reset?.invoke(current, reason)
+    }
 
     fun offer(value: Tap, frame: ShortArray, valid: () -> Boolean) {
         if (!current(value)) return

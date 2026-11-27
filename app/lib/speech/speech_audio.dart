@@ -24,9 +24,10 @@ final class PlayEvent extends SpeechAudioEvent {
 
 /// How loud the stream [id] is right now (0–1), timed to what is heard.
 final class PlayLevel extends SpeechAudioEvent {
-  const PlayLevel(this.id, this.value);
+  const PlayLevel(this.id, this.value, {this.playedBytes});
   final String id;
   final double value;
+  final int? playedBytes;
 }
 
 /// The person started speaking; [over] the app's own voice (which, with
@@ -38,9 +39,10 @@ final class SpeechStart extends SpeechAudioEvent {
 
 /// One utterance, as a 16 kHz mono WAV, once the person paused.
 final class Utterance extends SpeechAudioEvent {
-  const Utterance(this.wav, this.duration);
+  const Utterance(this.wav, this.duration, {this.speechDuration});
   final Uint8List wav;
   final Duration duration;
+  final Duration? speechDuration;
 }
 
 /// The microphone's level (0–1) during a call.
@@ -105,11 +107,18 @@ class SpeechAudio {
         final phase? when args['id'] is String => PlayEvent(args['id'] as String, phase),
         _ => null,
       },
-      'playLevel' when args['id'] is String => PlayLevel(args['id'] as String, value()),
+      'playLevel' when args['id'] is String => PlayLevel(
+        args['id'] as String,
+        value(),
+        playedBytes: args['playedBytes'] is num ? (args['playedBytes'] as num).toInt() : null,
+      ),
       'speechStart' => SpeechStart(over: args['over'] == true),
       'utterance' when args['wav'] is Uint8List => Utterance(
         args['wav'] as Uint8List,
         Duration(milliseconds: (args['ms'] as num?)?.toInt() ?? 0),
+        speechDuration: args['speechMs'] is num
+            ? Duration(milliseconds: (args['speechMs'] as num).toInt())
+            : null,
       ),
       'micLevel' => MicLevel(value()),
       'callError' => CallError('${args['reason']}'),

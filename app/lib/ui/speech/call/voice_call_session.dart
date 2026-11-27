@@ -188,13 +188,22 @@ class VoiceCallSession {
     // never a call that does not start (the handler is attached here, not at
     // the await below, so an early failure is not unhandled).
     final found = _liveModel().then<({StreamingAsrModel model, NativeTrial? trial})?>(
-      (chosen) => chosen,
-      onError: (Object _) => null,
+      (chosen) {
+        if (!_disposed && chosen == null) _call.setLiveCaptionsAvailable(false);
+        return chosen;
+      },
+      onError: (Object _) {
+        if (!_disposed) _call.setLiveCaptionsAvailable(false);
+        return null;
+      },
     );
     await _call.start();
     try {
       final chosen = await found;
-      if (chosen == null || _disposed || _call.phase == CallPhase.ended) return;
+      if (chosen == null || _disposed || _call.phase == CallPhase.ended) {
+        if (!_disposed && chosen == null) _call.setLiveCaptionsAvailable(false);
+        return;
+      }
       final live = _live = LiveWords(
         pcm,
         asr,
@@ -202,13 +211,18 @@ class VoiceCallSession {
         StreamingPcmSource.call,
         _call.live,
         trial: chosen.trial,
-        // Captions that stop mid-call leave the call itself going.
-        onFailure: (_) => _live = null,
+        // Captions that stop mid-call leave the call itself going, and fall
+        // back to safe ducking/timeout barge-in if realtime mode was on.
+        onFailure: (_) {
+          _live = null;
+          _call.setLiveCaptionsAvailable(false);
+        },
       );
       await live.start();
     } on Object {
-      // Without live captions the call goes on as before.
+      // Without live captions the call goes on with safe barge-in fallback.
       _live = null;
+      _call.setLiveCaptionsAvailable(false);
     }
   }
 

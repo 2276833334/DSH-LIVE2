@@ -118,7 +118,18 @@ class VoicePlugin :
                 val id = call.argument<Number>("pcmSession")?.toLong() ?: 0
                 if (source == null) StreamingPcm.disable(id)
                 else if (source == "call" || source == "dictation") {
-                    StreamingPcm.enable(source, id) { tap, bytes, valid -> main.post {
+                    StreamingPcm.enable(
+                        source,
+                        id,
+                        reset = { tap, reason ->
+                            main.post {
+                                if (StreamingPcm.current(tap)) sink?.success(mapOf(
+                                    "type" to "pcmReset", "source" to tap.source,
+                                    "pcmSession" to tap.id, "reason" to reason,
+                                ))
+                            }
+                        },
+                    ) { tap, bytes, valid -> main.post {
                         if (StreamingPcm.current(tap) && valid()) sink?.success(mapOf(
                             "type" to "pcm", "bytes" to bytes, "rate" to 16000,
                             "source" to tap.source, "pcmSession" to tap.id,

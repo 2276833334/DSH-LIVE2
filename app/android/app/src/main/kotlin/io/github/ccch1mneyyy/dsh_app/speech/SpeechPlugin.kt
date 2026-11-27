@@ -202,7 +202,13 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
             syncPlaying()
         }
 
-        override fun onLevel(stream: PcmStream, value: Double) = send("playLevel", "id" to stream.id, "value" to value)
+        override fun onLevel(stream: PcmStream, value: Double, playedBytes: Long) {
+            if (playedBytes >= 0L) {
+                send("playLevel", "id" to stream.id, "value" to value, "playedBytes" to playedBytes)
+            } else {
+                send("playLevel", "id" to stream.id, "value" to value)
+            }
+        }
 
         override fun onDone(stream: PcmStream) = ended(stream, "done")
 
@@ -362,7 +368,8 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
             send("speechStart", "over" to overPlayback)
         }
 
-        override fun onUtterance(wav: ByteArray, ms: Int) = send("utterance", "wav" to wav, "ms" to ms)
+        override fun onUtterance(wav: ByteArray, ms: Int, speechMs: Int) =
+            send("utterance", "wav" to wav, "ms" to ms, "speechMs" to speechMs)
 
         override fun onLevel(value: Double) = send("micLevel", "value" to value)
 

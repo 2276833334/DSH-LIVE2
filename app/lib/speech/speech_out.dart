@@ -480,6 +480,13 @@ class DeepSeekOut implements SpeechOut, SpeechPlayedProgress {
     return 0;
   }
 
+  /// Total milliseconds played across the entire reply so far.
+  int? get totalPlayedMs {
+    if (!levels) return null;
+    final at = min(_played, _written);
+    return at * 1000 ~/ (deepSeekTtsRate * 2);
+  }
+
   @override
   void duck(bool on) {
     if (_opened && !_stopped) unawaited(_audio.duck(id, on));
@@ -512,8 +519,12 @@ class DeepSeekOut implements SpeechOut, SpeechPlayedProgress {
           case PlayPhase.error:
             _close(const SpeechOutFailed('playback'));
         }
-      case PlayLevel(id: final which, :final value) when which == id:
-        _played += _tickBytes;
+      case PlayLevel(id: final which, :final value, :final playedBytes) when which == id:
+        if (playedBytes != null) {
+          _played = max(_played, min(playedBytes, _written));
+        } else {
+          _played += _tickBytes;
+        }
         if (!_events.isClosed) _events.add(SpeechOutLevel(value));
       default:
         break;

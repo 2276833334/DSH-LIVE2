@@ -98,6 +98,16 @@ class StreamingAsr {
     });
   }
 
+  /// Resets the active decoder state without reloading model files.
+  Future<void> reset() {
+    if (_disposed) return Future.value();
+    final run = _run;
+    return _enqueue(() async {
+      if (run != _run || !active || _worker == null || _worker!.closed) return;
+      await _worker!.request(const _Reset());
+    });
+  }
+
   /// Flushes queued audio and emits its final text. Cancellation drops queued audio and results.
   /// Both forms release the stream and model before returning.
   Future<void> stop({bool finalize = true}) {
@@ -150,6 +160,10 @@ class _Feed {
 class _Stop {
   const _Stop(this.finalize);
   final bool finalize;
+}
+
+class _Reset {
+  const _Reset();
 }
 
 class _Result {
@@ -288,6 +302,9 @@ Future<void> _recognize((SendPort, StreamingAsrDecoderFactory) arguments) async 
             if (text.isNotEmpty) replies.send(_Result(run, StreamingAsrFinal(text)));
           }
           release();
+        case _Reset():
+          decoder?.reset();
+          previous = '';
       }
       replies.send(const _Done());
     } catch (error, stack) {

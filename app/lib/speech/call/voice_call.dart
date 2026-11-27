@@ -63,7 +63,7 @@ import '../speech_audio.dart';
 import '../speech_out.dart';
 import '../voice_cloud.dart';
 import 'browser_call_task.dart'
-    show CallTaskProgress, CallTaskRunner, CallTaskSource, CallTaskState, CallTaskStateSource;
+    show CallTaskProgress, CallTaskRunner, CallTaskSource, CallTaskState, CallTaskStateSource, CallTaskTuning;
 import 'turn_words.dart';
 import 'voice_tuning.dart';
 
@@ -161,6 +161,21 @@ class VoiceCallController extends ChangeNotifier {
   /// The deadline this call uses: an explicit [confirmAfter] first, then the
   /// tuning's own (1.6 s while it is off).
   Duration get _confirmAfter => confirmAfter ?? tuning.active.confirmAfter;
+
+  bool _liveCaptionsAvailable = true;
+
+  /// Whether live streaming captions are actually available in this call.
+  bool get liveCaptionsAvailable => _liveCaptionsAvailable;
+
+  /// Updates live caption availability; when false, realtime mode falls back to
+  /// safe ducking/timeout barge-in instead of waiting silently for captions.
+  void setLiveCaptionsAvailable(bool on) {
+    if (_liveCaptionsAvailable == on) return;
+    _liveCaptionsAvailable = on;
+    notifyListeners();
+  }
+
+  bool get _wordGatedRealtime => tuning.enabled && _liveCaptionsAvailable;
 
   /// No reply yet this long after the person finished: the thinking cue, once a turn.
   final Duration cueAfter;
@@ -367,7 +382,7 @@ class VoiceCallController extends ChangeNotifier {
     }
     // 四期: the realtime mode reads the caption for what it says, never for the
     // sound behind it (§_judgeCaption).
-    if (tuning.enabled) {
+    if (_wordGatedRealtime) {
       _judgeCaption();
       notifyListeners();
       return;
@@ -417,7 +432,9 @@ class VoiceCallController extends ChangeNotifier {
       return;
     }
     final reading = readingText(_reply, _said);
-    if (reading.isNotEmpty && echoesReading(said, reading)) return;
+    final spokenReading = speakable(reading);
+    final targetReading = spokenReading.isEmpty ? reading : spokenReading;
+    if (targetReading.isNotEmpty && echoesReading(said, targetReading)) return;
     if (taken == OverWords.speech && said.runes.length >= tuning.active.liveRunes) _stopForWords();
   }
 
@@ -504,6 +521,7 @@ class VoiceCallController extends ChangeNotifier {
     if (tasks case final task?) _taskSub = task.announcements.listen(_onTaskWord);
     // 三期: the state the task already answers, watched only while the tuning is
     // on. Off, nothing is subscribed and nothing of it is said.
+    if (tasks is CallTaskTuning) (tasks as CallTaskTuning).tuning = tuning;
     _watchTaskProgress();
     _audioSub = audio.events.listen(_onAudio);
     final chosen = await choices();
@@ -547,7 +565,7 @@ class VoiceCallController extends ChangeNotifier {
     // own answer; the phone applies it after the reset and before any capture,
     // and puts it back to what it always was when the call ends or fails. A call
     // whose tuning is off sets nothing, and the payload stays what it was.
-    audio.duckOnOverForStart(!tuning.enabled);
+    audio.duckOnOverForStart(!_wordGatedRealtime);
     final started = audio.requiresSpeakerAck        ? await audio.startCallMuted(bargeIn: _bargeIn, pause: _pause, muted: _muted)
         : await audio.startCall(bargeIn: _bargeIn, pause: _pause);
     if (_disposed || _phase == CallPhase.ended) {
@@ -594,7 +612,7 @@ class VoiceCallController extends ChangeNotifier {
           // and a voice that cannot be ducked is not stopped for it either. What
           // stops her is what the words say: the caption ([_judgeCaption]) or the
           // recognized sentence ([_recognize]).
-          if (tuning.enabled) return;
+          if (_wordGatedRealtime) return;
           // The system voice cannot be turned down: she stops at once (the
           // turn behind it waits for the words, like the deadline below).
           if (!out.canDuck) {
@@ -615,14 +633,14 @@ class VoiceCallController extends ChangeNotifier {
           return;
         }
         _set(CallPhase.hearing);
-      case Utterance(:final wav, :final duration):
+      case Utterance(:final wav, :final duration, :final speechDuration):
         unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
         // Finished before the deadline: the words decide.
         _overTimer?.cancel();
         // The live words stand in until the recognizer's come back.
         if (_live.isNotEmpty) _heard = _live;
         _live = '';
-        unawaited(_recognize(wav, duration));
+        unawaited(_recognize(wav, duration, speechDuration: speechDuration));
       case CallError():
         _end(CallEnd.failed);
       case CallHangUp():
@@ -635,13 +653,14 @@ class VoiceCallController extends ChangeNotifier {
     }
   }
 
-  Future<void> _recognize(Uint8List wav, Duration duration) async {
+  Future<void> _recognize(Uint8List wav, Duration duration, {Duration? speechDuration}) async {
     final cloud = _cloud;
     if (cloud == null || _muted) return;
     // Said over her (she may already have stopped, if they talked on).
     final over = _over || _cutAt != null;
-    // Too short to be words (a cough, a knock).
-    if (duration < const Duration(milliseconds: 350)) {
+    // Too short to be words (a cough, a knock), measured on net speech duration when available.
+    final activeDuration = speechDuration ?? duration;
+    if (activeDuration < const Duration(milliseconds: 350)) {
       if (_over) {
         // Too short to be words: noise, so the reading goes on (§_carryOn).
         _carryOn(resume: true);
@@ -771,10 +790,12 @@ class VoiceCallController extends ChangeNotifier {
   bool _takingTurn(String text) {
     if (!tuning.enabled) return true;
     final reading = readingText(_reply, _said);
+    final spokenReading = speakable(reading);
+    final targetReading = spokenReading.isEmpty ? reading : spokenReading;
     // Nothing of hers to repeat, or too little of it to tell a quote from an
     // ordinary word: the sentence is whatever it is.
-    if (reading.isEmpty) return true;
-    return !echoesReading(text, reading);
+    if (targetReading.isEmpty) return true;
+    return !echoesReading(text, targetReading);
   }
 
   /// What was said to the phone task: answered here, in the call, and sent
@@ -827,8 +848,9 @@ class VoiceCallController extends ChangeNotifier {
   /// answer to them); otherwise it is a turn of its own, said by the task.
   void _sayTask(String text, {bool hushed = false, bool attach = false}) {
     if (_phase == CallPhase.ended) return;
-    _heard = text;
     _reply = text;
+    _said = '';
+    _voiced = false;
     if (attach && _turns.isNotEmpty) {
       _turns.last = CallTurn(_turns.last.you, her: text);
     } else if (_turns.isEmpty) {
@@ -1001,14 +1023,43 @@ class VoiceCallController extends ChangeNotifier {
     _set(CallPhase.hearing);
   }
 
+  static bool _isSpace(int codeUnit) =>
+      codeUnit == 0x20 || codeUnit == 0x0A || codeUnit == 0x0D || codeUnit == 0x09 || codeUnit == 0x3000;
+
+  /// Matches [heard] as a prefix of [reply] starting at [from], tolerating
+  /// whitespace/newline differences introduced by [SpeechChunker] and [_joined].
+  static int? _matchPrefixEnd(String reply, String heard, int from) {
+    if (from < 0 || from > reply.length) return null;
+    if (heard.isEmpty) return from;
+    if (reply.startsWith(heard, from)) return from + heard.length;
+    var i = from;
+    var j = 0;
+    var matched = 0;
+    while (j < heard.length) {
+      if (_isSpace(heard.codeUnitAt(j))) {
+        j++;
+        continue;
+      }
+      while (i < reply.length && _isSpace(reply.codeUnitAt(i))) {
+        i++;
+      }
+      if (i >= reply.length || reply.codeUnitAt(i) != heard.codeUnitAt(j)) return null;
+      i++;
+      j++;
+      matched++;
+    }
+    return matched > 0 ? i : null;
+  }
+
   /// 四期: [heard] — a voice's own count of what it said — as what the person has
   /// heard of [_reply]. The voice began at [from], so the two are read together;
   /// a reply that does not hold [heard] at [from] says nothing about it, and the
   /// voice's own text stands as it is (nothing is claimed then).
   String _heardInReply(String heard, int? from) {
-    if (from == null || from < 0 || from > _reply.length) return heard;
-    if (!_reply.startsWith(heard, from)) return heard;
-    return _reply.substring(0, from + heard.length);
+    if (from == null) return heard;
+    final end = _matchPrefixEnd(_reply, heard, from);
+    if (end == null) return heard;
+    return _reply.substring(0, end);
   }
 
   /// 四期: what she has said of [_reply], as the reply's own prefix. A voice made
@@ -1030,8 +1081,14 @@ class VoiceCallController extends ChangeNotifier {
   /// the person was cut off. Never a report from another reply either — what is
   /// read here is this reply's own [_heardAt].
   String? _heardWhere(String? heard, int? from) {
-    final read = heard == null ? null : _heardInReply(heard, from);
-    final found = read != null && (from == null || from < 0 || from > _reply.length || _reply.startsWith(heard!, from)) ? read : null;
+    final matchedEnd = heard == null
+        ? null
+        : (from == null || from < 0 || from > _reply.length
+              ? heard.length
+              : _matchPrefixEnd(_reply, heard, from));
+    final found = heard != null && matchedEnd != null
+        ? (from == null || from < 0 || from > _reply.length ? heard : _reply.substring(0, matchedEnd))
+        : null;
     if (found != null) {
       final at = found.length;
       final known = _heardAt;
@@ -1051,9 +1108,7 @@ class VoiceCallController extends ChangeNotifier {
     if (from == null || _reply.isEmpty) return null;
     // The base is where this voice began; a reply that does not hold what it
     // heard there says nothing about what the person has heard.
-    if (from < 0 || from > _reply.length) return null;
-    if (!_reply.startsWith(_heldAt ?? '', from)) return null;
-    return from + (_heldAt ?? '').length;
+    return _matchPrefixEnd(_reply, _heldAt ?? '', from);
   }
 
   /// The person takes the turn over her: she stops where they cut in, and so

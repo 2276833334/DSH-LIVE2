@@ -43,6 +43,8 @@ class NeuralGate(
     private var requestedQuietSamples = 0
     private var utteranceSamples = 0
     private var playingSince = -1L
+    override var lastTrailingQuietMs: Long = 0L
+        private set
 
     /** This pause's check failed: it ends after the energy gate's hangover instead. */
     private var turnFailed = false
@@ -148,6 +150,7 @@ class NeuralGate(
         done = false
         generation++
         loudSamples = 0
+        lastTrailingQuietMs = quietSamples * 1000L / RATE
         quietSamples = 0
         requestedQuietSamples = 0
         size = minOf(size, PREROLL_SAMPLES)
@@ -162,6 +165,7 @@ class NeuralGate(
         generation++
         loudSamples = 0
         quietSamples = 0
+        lastTrailingQuietMs = 0L
         requestedQuietSamples = 0
         utteranceSamples = 0
         written = 0

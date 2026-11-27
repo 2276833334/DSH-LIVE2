@@ -35,7 +35,7 @@ class PcmStream(
 ) {
     interface Listener {
         fun onStart(stream: PcmStream)
-        fun onLevel(stream: PcmStream, value: Double)
+        fun onLevel(stream: PcmStream, value: Double, playedBytes: Long = -1L)
         fun onDone(stream: PcmStream)
         fun onStopped(stream: PcmStream)
         fun onError(stream: PcmStream, reason: String)
@@ -168,8 +168,14 @@ class PcmStream(
                             if (pendingLength == frameBytes) {
                                 val value = loudness(pending, pendingLength)
                                 // Frames queued ahead of this one: written before it, less what has played.
-                                val ahead = (frames + (i - offset) / 2 - t.playbackHeadPosition.toLong()).coerceAtLeast(0)
-                                main.postDelayed({ if (!stopped) listener.onLevel(this, value) }, ahead * 1000 / rate)
+                                val ahead = (frames + (i - offset) / 2 - (t.playbackHeadPosition.toLong() and 0xFFFFFFFFL)).coerceAtLeast(0)
+                                main.postDelayed({
+                                    if (!stopped) {
+                                        val head = runCatching { t.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(-1L)
+                                        val playedBytes = if (head >= 0L) head * 2L else -1L
+                                        listener.onLevel(this, value, playedBytes)
+                                    }
+                                }, ahead * 1000 / rate)
                                 pendingLength = 0
                             }
                         }
