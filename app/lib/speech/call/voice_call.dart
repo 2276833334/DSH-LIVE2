@@ -59,13 +59,23 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../../diagnostics/diagnostics_channel.dart';
+import '../../voice/speaker_voiceprint.dart';
 import '../speech_audio.dart';
 import '../speech_out.dart';
 import '../voice_cloud.dart';
 import 'browser_call_task.dart'
-    show CallTaskProgress, CallTaskRunner, CallTaskSource, CallTaskState, CallTaskStateSource, CallTaskTuning;
+    show
+        BrowserTaskStage,
+        CallTaskProgress,
+        CallTaskRunner,
+        CallTaskSource,
+        CallTaskState,
+        CallTaskStateSource,
+        CallTaskTuning;
 import 'turn_words.dart';
+import 'voice_acoustics.dart';
 import 'voice_tuning.dart';
+import 'voice_turn_judge.dart';
 
 enum CallPhase {
   /// Getting the microphone.
@@ -145,6 +155,12 @@ class AcousticSample {
     required this.liveCaption,
     required this.rawText,
     required this.action,
+    this.rmsDbfs,
+    this.proximity,
+    this.judgeAction,
+    this.judgeLatencyMs,
+    this.speakerMatch,
+    this.speakerScore,
   });
 
   final Uint8List wav;
@@ -156,6 +172,12 @@ class AcousticSample {
   final String liveCaption;
   final String rawText;
   final String action;
+  final double? rmsDbfs;
+  final String? proximity;
+  final String? judgeAction;
+  final int? judgeLatencyMs;
+  final String? speakerMatch;
+  final double? speakerScore;
 }
 
 class VoiceCallController extends ChangeNotifier {
@@ -172,6 +194,8 @@ class VoiceCallController extends ChangeNotifier {
     this.cueAfter = const Duration(milliseconds: 1200),
     this.tuning = const VoiceTuning(),
     this.onAcousticSample,
+    this.turnJudge,
+    this.speakerVerifier,
   });
 
   /// Talking on over her this long is taking the turn, whatever the words:
@@ -203,7 +227,22 @@ class VoiceCallController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool get _wordGatedRealtime => tuning.enabled && _liveCaptionsAvailable;
+  bool get _wordGatedRealtime => (tuning.enabled || tuning.fastSlowGate) && _liveCaptionsAvailable;
+
+  /// Optional slow-channel DeepSeek judge for fast/slow dual-channel gating.
+  final VoiceTurnJudge? turnJudge;
+
+  /// Optional on-device owner voiceprint verifier.
+  final VoiceSpeakerVerifier? speakerVerifier;
+
+  /// True when the fast channel stopped playback on an explicit emergency stop word.
+  bool _heldByFastStop = false;
+
+  bool get _hasActiveTask {
+    final state = taskState;
+    if (state != null) return state.stage != BrowserTaskStage.none && !state.ended;
+    return tasks?.cancelling ?? false;
+  }
 
   /// No reply yet this long after the person finished: the thinking cue, once a turn.
   final Duration cueAfter;
@@ -462,6 +501,19 @@ class VoiceCallController extends ChangeNotifier {
     if (_held) return;
     final said = _live;
     if (said.isEmpty) return;
+    final reading = readingText(_reply, _said);
+    final spokenReading = speakable(reading);
+    final targetReading = spokenReading.isEmpty ? reading : spokenReading;
+    if (targetReading.isNotEmpty && echoesReading(said, targetReading)) return;
+
+    if (tuning.fastSlowGate) {
+      if (fastEmergencyStopCaption(said, tuning: tuning, hasActiveTask: _hasActiveTask)) {
+        _heldByFastStop = true;
+        _stopForWords();
+      }
+      return;
+    }
+
     if (stopReading(said, tuning: tuning)) {
       _stopForWords();
       return;
@@ -471,10 +523,6 @@ class VoiceCallController extends ChangeNotifier {
       _stopForWords();
       return;
     }
-    final reading = readingText(_reply, _said);
-    final spokenReading = speakable(reading);
-    final targetReading = spokenReading.isEmpty ? reading : spokenReading;
-    if (targetReading.isNotEmpty && echoesReading(said, targetReading)) return;
     if (taken == OverWords.speech && said.runes.length >= tuning.active.liveRunes) _stopForWords();
   }
 
@@ -681,7 +729,9 @@ class VoiceCallController extends ChangeNotifier {
         _overTimer?.cancel();
         // The live words stand in until the recognizer's come back.
         final liveCaption = _live;
-        if (_live.isNotEmpty) _heard = _live;
+        if (!(_over && tuning.fastSlowGate && !_heldByFastStop) && _live.isNotEmpty) {
+          _heard = _live;
+        }
         _live = '';
         unawaited(_recognize(wav, duration, speechDuration: speechDuration, liveCaption: liveCaption));
       case CallInfo(:final echoCancelled, :final gate):
@@ -706,8 +756,12 @@ class VoiceCallController extends ChangeNotifier {
     Duration? speechDuration,
     String liveCaption,
     String rawText,
-    String action,
-  ) {
+    String action, {
+    VoiceAcousticProfile? acoustics,
+    String? judgeAction,
+    int? judgeLatencyMs,
+    SpeakerMatchResult? speakerMatch,
+  }) {
     final hook = onAcousticSample;
     if (hook == null) return;
     unawaited(
@@ -722,6 +776,12 @@ class VoiceCallController extends ChangeNotifier {
           liveCaption: liveCaption,
           rawText: rawText,
           action: action,
+          rmsDbfs: acoustics?.rmsDbfs,
+          proximity: acoustics?.label,
+          judgeAction: judgeAction,
+          judgeLatencyMs: judgeLatencyMs,
+          speakerMatch: speakerMatch?.kind.name,
+          speakerScore: speakerMatch?.score,
         ),
       ).catchError((Object _) {}),
     );
@@ -754,6 +814,9 @@ class VoiceCallController extends ChangeNotifier {
     final mine = ++_recognizing;
     _error = null;
     if (!_over) _set(CallPhase.thinking);
+    final Future<SpeakerMatchResult>? speakerFuture = tuning.voiceprintGuard && speakerVerifier != null
+        ? speakerVerifier!(wav, speechDuration: speechDuration).catchError((Object _) => SpeakerMatchResult.skipped)
+        : null;
     String text;
     try {
       unawaited(const DiagnosticsChannel().recordVoiceStage('recognizing', backend: 'cloud'));
@@ -818,15 +881,175 @@ class VoiceCallController extends ChangeNotifier {
       await _takeTask(text);
       return;
     }
-    if (_over) _cutIn();
+    final acoustics = analyzeWavAcoustics(wav, duration: duration, speechDuration: speechDuration);
+    final speakerResult = speakerFuture == null ? SpeakerMatchResult.skipped : await speakerFuture;
+    if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
+
+    if (tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger) {
+      _emitSample(
+        wav,
+        duration,
+        speechDuration,
+        liveCaption,
+        text,
+        _over ? 'voiceprint_stranger_over' : 'voiceprint_stranger_idle',
+        acoustics: acoustics,
+        speakerMatch: speakerResult,
+      );
+      if (_over) {
+        _carryOn(resume: true);
+      } else if (_phase == CallPhase.thinking || _phase == CallPhase.hearing) {
+        _set(_out == null ? CallPhase.listening : CallPhase.speaking);
+      }
+      return;
+    }
+
+    final judge = turnJudge;
+    final judgeOver = _over && tuning.fastSlowGate && !_heldByFastStop;
+    final ownerConfirmed = speakerResult.kind == SpeakerMatchKind.owner;
+    final judgeIdleFar = !_over && tuning.idleFarFieldGuard && acoustics.isFarField && !ownerConfirmed;
+    final judgeIdleUncertain = !_over && tuning.voiceprintGuard && speakerResult.kind == SpeakerMatchKind.uncertain;
+    String? judgeAction;
+    int? judgeLatencyMs;
+    if (judge != null &&
+        taken == OverWords.speech &&
+        text.trim().isNotEmpty &&
+        (judgeOver || judgeIdleFar || judgeIdleUncertain)) {
+      VoiceJudgeResult verdict;
+      try {
+        verdict = await judge(
+          VoiceJudgeContext(
+            utterance: text.trim(),
+            speaking: _over,
+            currentReading: _over ? readingText(_reply, _said) : '',
+            recentTurns: [
+              for (final t in _turns) VoiceJudgeTurn(you: t.you, her: t.her),
+            ],
+            proximity: acoustics.proximity,
+            rmsDbfs: acoustics.rmsDbfs,
+            hasActiveTask: _hasActiveTask,
+            taskStatus: taskStatus,
+            speakerHint: speakerResult.judgeHint,
+          ),
+        );
+      } catch (_) {
+        verdict = const VoiceJudgeResult(action: VoiceJudgeAction.talk, source: 'fail_open');
+      }
+      if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
+      judgeAction = verdict.action.name;
+      judgeLatencyMs = verdict.latencyMs;
+      switch (verdict.action) {
+        case VoiceJudgeAction.ignore:
+          _emitSample(
+            wav,
+            duration,
+            speechDuration,
+            liveCaption,
+            text,
+            judgeOver ? 'slow_ignore_over' : 'slow_ignore_idle_far',
+            acoustics: acoustics,
+            judgeAction: judgeAction,
+            judgeLatencyMs: judgeLatencyMs,
+            speakerMatch: speakerResult,
+          );
+          if (_over) {
+            _carryOn(resume: true);
+          } else if (_phase == CallPhase.thinking || _phase == CallPhase.hearing) {
+            _set(_out == null ? CallPhase.listening : CallPhase.speaking);
+          }
+          return;
+        case VoiceJudgeAction.hush:
+          _emitSample(
+            wav,
+            duration,
+            speechDuration,
+            liveCaption,
+            text,
+            'slow_hush',
+            acoustics: acoustics,
+            judgeAction: judgeAction,
+            judgeLatencyMs: judgeLatencyMs,
+            speakerMatch: speakerResult,
+          );
+          if (_over || _out != null || !_replyDone) {
+            _hushReading();
+          } else {
+            _set(CallPhase.listening);
+          }
+          return;
+        case VoiceJudgeAction.stop:
+          _emitSample(
+            wav,
+            duration,
+            speechDuration,
+            liveCaption,
+            text,
+            'slow_stop',
+            acoustics: acoustics,
+            judgeAction: judgeAction,
+            judgeLatencyMs: judgeLatencyMs,
+            speakerMatch: speakerResult,
+          );
+          if (_over) _cutIn();
+          _set(_out == null ? CallPhase.listening : CallPhase.speaking);
+          return;
+        case VoiceJudgeAction.cancelTask:
+          if (_hasActiveTask && tasks != null) {
+            _emitSample(
+              wav,
+              duration,
+              speechDuration,
+              liveCaption,
+              text,
+              'slow_cancel_task',
+              acoustics: acoustics,
+              judgeAction: judgeAction,
+              judgeLatencyMs: judgeLatencyMs,
+              speakerMatch: speakerResult,
+            );
+            await _takeTask('别查了');
+            return;
+          }
+        case VoiceJudgeAction.talk:
+          break;
+      }
+    }
+    if (_over) {
+      if (_out == null && !_held && _replyDone) {
+        _over = false;
+        _heldByFastStop = false;
+      } else {
+        _cutIn();
+      }
+    }
     if (taken != OverWords.speech || text.trim().isEmpty) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, taken == OverWords.stop ? 'stop' : 'empty');
+      _emitSample(
+        wav,
+        duration,
+        speechDuration,
+        liveCaption,
+        text,
+        taken == OverWords.stop ? 'stop' : 'empty',
+        acoustics: acoustics,
+        judgeAction: judgeAction,
+        judgeLatencyMs: judgeLatencyMs,
+      );
       // 停, agreement after she stopped, or nothing at all: nothing to send (where
       // she was cut off still goes with the next message).
       _set(_out == null ? CallPhase.listening : CallPhase.speaking);
       return;
     }
-    _emitSample(wav, duration, speechDuration, liveCaption, text, 'chat');
+    _emitSample(
+      wav,
+      duration,
+      speechDuration,
+      liveCaption,
+      text,
+      'chat',
+      acoustics: acoustics,
+      judgeAction: judgeAction,
+      judgeLatencyMs: judgeLatencyMs,
+    );
     _heard = text.trim();
     _turns.add(CallTurn(_heard));
     _chatTurn = _turns.length - 1;
@@ -878,7 +1101,7 @@ class VoiceCallController extends ChangeNotifier {
   /// reply is being read; with nothing of hers to repeat this answers true, so
   /// nothing about phase 2 or about a reply that has not begun changes.
   bool _takingTurn(String text) {
-    if (!tuning.enabled) return true;
+    if (!tuning.enabled && !tuning.fastSlowGate) return true;
     final reading = readingText(_reply, _said);
     final spokenReading = speakable(reading);
     final targetReading = spokenReading.isEmpty ? reading : spokenReading;
@@ -898,6 +1121,7 @@ class VoiceCallController extends ChangeNotifier {
     // of what it still writes is read over the task's answer.
     _overTimer?.cancel();
     _over = false;
+    _heldByFastStop = false;
     _chatTurn = -1;
     _stopVoice();
     _voiced = false;
@@ -1197,6 +1421,7 @@ class VoiceCallController extends ChangeNotifier {
     if (!_over) return;
     unawaited(const DiagnosticsChannel().recordVoiceStage('interrupted'));
     _over = false;
+    _heldByFastStop = false;
     // 四期: what the person has heard of the reply — a voice's own [heard] counts
     // from its own first word, so a reading picked up midway is measured back
     // into the reply through the base it began at.
@@ -1230,6 +1455,7 @@ class VoiceCallController extends ChangeNotifier {
   void _hushReading() {
     _overTimer?.cancel();
     _over = false;
+    _heldByFastStop = false;
     // Stopped for the words: what came meanwhile was never handed to her voice.
     if (_held) _spoken = _reply.length;
     _held = false;
@@ -1257,6 +1483,7 @@ class VoiceCallController extends ChangeNotifier {
   void _carryOn({bool resume = false}) {
     _overTimer?.cancel();
     _over = false;
+    _heldByFastStop = false;
     // 四期: the position is read before the hold is let go — a reading already
     // picked up midway counts from its own base, and only [_heldResume] knows
     // which part of the reply that count stands for. A count that cannot be
@@ -1500,6 +1727,7 @@ class VoiceCallController extends ChangeNotifier {
     _ended = why;
     _overTimer?.cancel();
     _cueTimer?.cancel();
+    _heldByFastStop = false;
     _heldMs = null;
     _cutMs = null;
     _echoCancelled = null;

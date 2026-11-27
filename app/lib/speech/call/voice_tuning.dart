@@ -98,6 +98,9 @@ const _cancelTaskWords = [
 class VoiceTuning {
   const VoiceTuning({
     this.enabled = false,
+    this.fastSlowGate = false,
+    this.idleFarFieldGuard = false,
+    this.voiceprintGuard = false,
     this.confirmAfter = const Duration(milliseconds: 1600),
     this.liveRunes = 4,
     this.backchannel = _backchannelWords,
@@ -112,6 +115,17 @@ class VoiceTuning {
   /// Whether the call consumes the values below. Off: [active] answers the
   /// defaults, so this tuning changes nothing about a call.
   final bool enabled;
+
+  /// Fast/slow dual-channel barge-in gate:
+  /// - Fast channel (live captions): only explicit emergency stop / hush / active-task cancel stops playback.
+  /// - Slow channel (DeepSeek): full utterance is judged against context before cutting in.
+  final bool fastSlowGate;
+
+  /// Scheme B: when idle/listening, far-field quiet utterances are also vetted by the slow-channel judge.
+  final bool idleFarFieldGuard;
+
+  /// On-device owner voiceprint verification to filter bystander speech.
+  final bool voiceprintGuard;
 
   /// Talking on over her this long is taking the turn, whatever the words
   /// (1.6 s: phase 2's [VoiceCallController.confirmAfter] default).

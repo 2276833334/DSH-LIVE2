@@ -21,7 +21,9 @@ import '../../../speech/speech_audio.dart';
 import '../../../speech/speech_settings.dart';
 import '../../../state/android_features.dart' show operatingSystemProvider;
 import '../../../state/voice_settings.dart';
+import '../../../state/voiceprint_state.dart';
 import 'voice_call_session.dart';
+import 'voiceprint_page.dart';
 import '../../common/app_sheet.dart';
 import '../../companion/companion_stage.dart';
 import '../../companion/companion_voice_page.dart';
@@ -213,6 +215,9 @@ class _BackdropChooserState extends ConsumerState<_BackdropChooser> {
   Future<void> _setAcousticCapture(bool on) =>
       ref.read(callSettingsProvider.notifier).edit((saved) => saved.copyWith(acousticCapture: on));
 
+  Future<void> _setIdleFarFieldGuard(bool on) =>
+      ref.read(callSettingsProvider.notifier).edit((saved) => saved.copyWith(idleFarFieldGuard: on));
+
   Future<void> _pick(CallSettings now) async {
     setState(() {
       _picking = true;
@@ -376,6 +381,27 @@ class _BackdropChooserState extends ConsumerState<_BackdropChooser> {
                     subtitle: _phase3Subtitle(context),
                     value: settings.phase3Realtime,
                     onChanged: (on) => unawaited(_setPhase3(on)),
+                  ),
+                  SettingsSwitchTile(
+                    key: const ValueKey('call-idle-far-field-guard'),
+                    title: _idleFarFieldTitle(context),
+                    subtitle: _idleFarFieldSubtitle(context),
+                    value: settings.idleFarFieldGuard,
+                    onChanged: (on) => unawaited(_setIdleFarFieldGuard(on)),
+                  ),
+                  SettingsTile(
+                    key: const ValueKey('call-voiceprint'),
+                    title: '机主声纹锁定',
+                    value: Text(
+                      !settings.voiceprintGuard
+                          ? '已关闭'
+                          : ref.watch(voiceprintProvider).enrolled
+                          ? '已开启 · 已录入'
+                          : '未录入',
+                    ),
+                    onTap: () => unawaited(
+                      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const VoiceprintPage())),
+                    ),
                   ),
                   SettingsSwitchTile(
                     key: const ValueKey('call-acoustic-capture'),
@@ -549,6 +575,13 @@ String _acousticCaptureSubtitle(BuildContext context) => Localizations.localeOf(
     ? 'Save WAV & JSONL samples locally (next call)'
     : '本地保存通话音频与识别样本（下一通生效）';
 
+String _idleFarFieldTitle(BuildContext context) =>
+    Localizations.localeOf(context).languageCode == 'en' ? 'Idle far-field chatter guard' : '待机远场防误触';
+
+String _idleFarFieldSubtitle(BuildContext context) => Localizations.localeOf(context).languageCode == 'en'
+    ? 'Filter distant bystander speech while listening (next call)'
+    : '她闭嘴听着时，远处人声先判是否为闲聊（下一通生效）';
+
 String? _telemetryLine(BuildContext context, WidgetRef ref) {
   final session = ref.read(voiceCallSessionsProvider).current;
   if (session == null) return null;
@@ -556,7 +589,9 @@ String? _telemetryLine(BuildContext context, WidgetRef ref) {
   final aec = call.echoCancelled == null ? '—' : (call.echoCancelled! ? 'on' : 'off');
   final gate = call.gateKind ?? '—';
   final live = call.liveCaptionsAvailable ? 'ready' : 'off';
-  return 'AEC: $aec · Gate: $gate · Live ASR: $live';
+  final dual = call.tuning.fastSlowGate ? 'on' : 'off';
+  final vp = call.tuning.voiceprintGuard ? 'on' : 'off';
+  return 'AEC: $aec · Gate: $gate · Live ASR: $live · Dual: $dual · VP: $vp';
 }
 
 /// 快 / 适中 / 耐心, for 停顿多久算说完 here and in the settings.

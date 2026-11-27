@@ -487,6 +487,143 @@ export class AuthBridge {
     return {}
   }
 
+  /**
+   * `appAuth/judgeVoiceTurn`: fast DeepSeek Flash classification for voice call
+   * slow-channel turn gating using the signed-in account token or host API key.
+   */
+  async judgeVoiceTurn(payload) {
+    if (!isObject(payload) || typeof payload.system !== 'string' || typeof payload.user !== 'string') {
+      return { ok: false, reason: 'invalid_payload' }
+    }
+    const system = payload.system.trim()
+    const user = payload.user.trim()
+    if (!system || !user || system.length > 4000 || user.length > 4000) {
+      return { ok: false, reason: 'invalid_payload' }
+    }
+    const rawTimeout = typeof payload.timeoutMs === 'number' && Number.isFinite(payload.timeoutMs)
+      ? Math.trunc(payload.timeoutMs)
+      : 2200
+    const timeoutMs = Math.max(500, Math.min(5000, rawTimeout))
+
+    const validSecret = (value) => typeof value === 'string' && value.trim().length > 0 && !/[\x00-\x20\x7f-\uffff]/.test(value)
+
+    let route
+    let endpoint
+    let headers
+    let secret
+
+    try {
+      const account = this.#get('deepseekAccount')
+      let origin = 'https://api.deepseek.com'
+      if (typeof account?.inferenceOrigin === 'string' && account.inferenceOrigin.trim()) {
+        try {
+          const parsed = new URL(account.inferenceOrigin.trim())
+          if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password &&
+              parsed.pathname === '/' && !parsed.search && !parsed.hash) {
+            origin = parsed.origin
+          }
+        } catch {
+          // Keep default official origin.
+        }
+      }
+      const accountEndpoint = new URL('/anthropic/v1/messages', origin).href
+      const token = await account?.resolveToken?.(accountEndpoint)
+      if (validSecret(token)) {
+        route = 'account'
+        endpoint = accountEndpoint
+        secret = token
+        headers = {
+          'x-dsh-auth-token': token,
+          'anthropic-version': '2023-06-01',
+          'content-type': 'application/json',
+        }
+      }
+    } catch {
+      // Fall through to host API key.
+    }
+
+    if (!secret) {
+      try {
+        const credentials = this.#get('credentials')
+        const hit = await credentials?.resolve?.('DEEPSEEK_API_KEY')
+        const key = hit?.value
+        if (validSecret(key)) {
+          route = 'api-key'
+          endpoint = 'https://api.deepseek.com/anthropic/v1/messages'
+          secret = key
+          headers = {
+            'x-api-key': key,
+            'anthropic-version': '2023-06-01',
+            'content-type': 'application/json',
+          }
+        }
+      } catch {
+        // No host API key.
+      }
+    }
+
+    if (!secret) return { ok: false, reason: 'no_credential' }
+
+    try {
+      const response = await this.#fetch(endpoint, {
+        method: 'POST',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          model: 'deepseek-flash',
+          max_tokens: 24,
+          temperature: 0,
+          thinking: { type: 'disabled' },
+          system,
+          messages: [{ role: 'user', content: user }],
+        }),
+      })
+      if (!response.ok) {
+        response.body?.cancel?.().catch(() => {})
+        return { ok: false, reason: `http_${response.status}` }
+      }
+      if (!response.body) return { ok: false, reason: 'invalid_response' }
+      const reader = response.body.getReader()
+      const chunks = []
+      let size = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          size += value.byteLength
+          if (size > 65536) {
+            await reader.cancel()
+            return { ok: false, reason: 'invalid_response' }
+          }
+          chunks.push(value)
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      let data
+      try {
+        data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      } catch {
+        return { ok: false, reason: 'invalid_response' }
+      }
+      const blocks = Array.isArray(data?.content) ? data.content : []
+      const text = blocks
+        .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join(' ')
+        .trim()
+        .slice(0, 128)
+      if (!text || text.includes(secret)) return { ok: false, reason: 'invalid_response' }
+      return { ok: true, text, route }
+    } catch (error) {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        return { ok: false, reason: 'timeout' }
+      }
+      return { ok: false, reason: 'network' }
+    }
+  }
+
   /** Withdraws every attempt (plugin unload). */
   dispose() {
     for (const attempt of this.#attempts.values()) {

@@ -806,6 +806,18 @@ void main() {
     expect(find.text('下一通通话生效'), findsOneWidget);
     final container = ProviderScope.containerOf(tester.element(find.byType(VoiceCallPage)));
     expect(container.read(callSettingsProvider).phase3Realtime, isFalse, reason: '默认关');
+    expect(container.read(callSettingsProvider).idleFarFieldGuard, isTrue, reason: '待机远场防误触默认开');
+
+    await tester.ensureVisible(find.byKey(const ValueKey('call-idle-far-field-guard')));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('待机远场防误触'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('call-idle-far-field-guard')));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(container.read(callSettingsProvider).idleFarFieldGuard, isFalse);
+    expect(container.read(callSettingsProvider).voiceprintGuard, isTrue, reason: '机主声纹防旁人默认开');
+    expect(find.byKey(const ValueKey('call-voiceprint')), findsOneWidget);
 
     await tester.ensureVisible(find.byKey(const ValueKey('call-phase3')));
     await tester.pump(const Duration(milliseconds: 300));

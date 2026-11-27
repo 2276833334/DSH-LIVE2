@@ -13,10 +13,12 @@ import '../../state/streaming_asr_state.dart' show SystemAsrReadiness, ohosStrea
 import '../../state/voice_model_state.dart';
 import '../../state/voice_settings.dart';
 import '../../state/voice_state.dart';
+import '../../state/voiceprint_state.dart';
 import '../common/app_dialog.dart';
 import '../companion/companion_voice_page.dart';
 import '../providers/provider_widgets.dart';
 import '../speech/call/call_backdrop.dart';
+import '../speech/call/voiceprint_page.dart';
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
@@ -252,6 +254,19 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
               value: call.cue,
               onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(cue: on))),
             ),
+            if (!ohos && !wordsForIos)
+              SettingsTile(
+                key: const ValueKey('speech-call-voiceprint'),
+                title: '机主声纹锁定',
+                value: Text(
+                  !call.voiceprintGuard
+                      ? '已关闭'
+                      : ref.watch(voiceprintProvider).enrolled
+                      ? '已开启 · 已录入'
+                      : '未录入',
+                ),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const VoiceprintPage())),
+              ),
           ],
         ),
       ],

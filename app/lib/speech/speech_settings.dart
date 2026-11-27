@@ -162,6 +162,8 @@ class CallSettings {
     this.visual = CallVisual.glass,
     this.pause = CallPause.normal,
     this.phase3Realtime = false,
+    this.idleFarFieldGuard = true,
+    this.voiceprintGuard = true,
     this.acousticCapture = false,
   });
 
@@ -194,6 +196,12 @@ class CallSettings {
   /// way.
   final bool phase3Realtime;
 
+  /// Scheme B: when AI is idle/listening, far-field quiet speech is vetted by DeepSeek.
+  final bool idleFarFieldGuard;
+
+  /// On-device owner voiceprint verification to filter bystander speech.
+  final bool voiceprintGuard;
+
   /// Opt-in debug hook: save captured WAV utterances and JSONL metadata locally.
   final bool acousticCapture;
 
@@ -207,6 +215,8 @@ class CallSettings {
     CallVisual? visual,
     CallPause? pause,
     bool? phase3Realtime,
+    bool? idleFarFieldGuard,
+    bool? voiceprintGuard,
     bool? acousticCapture,
   }) => CallSettings(
     bargeIn: bargeIn ?? this.bargeIn,
@@ -218,6 +228,8 @@ class CallSettings {
     visual: visual ?? this.visual,
     pause: pause ?? this.pause,
     phase3Realtime: phase3Realtime ?? this.phase3Realtime,
+    idleFarFieldGuard: idleFarFieldGuard ?? this.idleFarFieldGuard,
+    voiceprintGuard: voiceprintGuard ?? this.voiceprintGuard,
     acousticCapture: acousticCapture ?? this.acousticCapture,
   );
 }
@@ -250,6 +262,8 @@ class CallSettingsController extends Notifier<CallSettings> {
         // Only true when the saved settings say so: absent or unreadable is off,
         // which is phase 2's call.
         phase3Realtime: json['phase3Realtime'] == true,
+        idleFarFieldGuard: json['idleFarFieldGuard'] != false,
+        voiceprintGuard: json['voiceprintGuard'] != false,
         acousticCapture: json['acousticCapture'] == true,
       );
     } on Object {
@@ -292,6 +306,8 @@ class CallSettingsController extends Notifier<CallSettings> {
         'visual': next.visual.name,
         'pause': next.pause.name,
         'phase3Realtime': next.phase3Realtime,
+        'idleFarFieldGuard': next.idleFarFieldGuard,
+        'voiceprintGuard': next.voiceprintGuard,
         'acousticCapture': next.acousticCapture,
       }),
     );

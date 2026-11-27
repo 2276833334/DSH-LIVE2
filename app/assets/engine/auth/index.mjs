@@ -58,7 +58,7 @@ async function hostImport(specifier) {
 const { TypertRemoteService, Remote, RemoteError } = await hostImport('@deepseek-ai/dsh-typert-protocol')
 
 /** The Remote methods, by implementation name (= wire method name). */
-const REMOTE_METHODS = ['list', 'usage', 'begin', 'poll', 'answer', 'cancel', 'signOut']
+const REMOTE_METHODS = ['list', 'usage', 'begin', 'poll', 'answer', 'cancel', 'signOut', 'judgeVoiceTurn']
 const markRemoteMethods = []
 
 export default class AppAuth extends TypertRemoteService {
@@ -100,6 +100,10 @@ export default class AppAuth extends TypertRemoteService {
 
   signOut(provider) {
     return this.bridge.signOut(provider)
+  }
+
+  judgeVoiceTurn(payload) {
+    return this.bridge.judgeVoiceTurn(payload)
   }
 }
 

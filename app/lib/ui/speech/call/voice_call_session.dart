@@ -35,6 +35,7 @@ import '../../../state/streaming_pcm_state.dart';
 import '../../../usage/usage_stats.dart';
 import '../../../state/voice_settings.dart';
 import '../../../state/voice_state.dart';
+import '../../../state/voiceprint_state.dart';
 import '../../../speech/deepseek_speech.dart';
 import '../../../speech/speech_audio.dart';
 import '../../../speech/speech_out.dart';
@@ -47,6 +48,7 @@ import '../../../voice/streaming_pcm.dart';
 import '../../../speech/call/thinking_cue.dart';
 import '../../../speech/call/voice_call.dart';
 import '../../../speech/call/voice_tuning.dart';
+import '../../../speech/call/voice_turn_judge.dart';
 import '../../chat/voice/voice_bridge.dart';
 import 'call_visuals.dart';
 
@@ -89,6 +91,8 @@ class VoiceCallSession {
         }
       },
       onAcousticSample: _saveAcousticSample,
+      turnJudge: _container.read(voiceTurnJudgeProvider),
+      speakerVerifier: _container.read(voiceSpeakerVerifierProvider),
     )..addListener(_changed);
     // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
     // The container, not a page: a page may be gone while these answer.
@@ -206,6 +210,12 @@ class VoiceCallSession {
       'liveCaption': sample.liveCaption,
       'rawText': sample.rawText,
       'action': sample.action,
+      if (sample.rmsDbfs != null) 'rmsDbfs': sample.rmsDbfs,
+      if (sample.proximity != null) 'proximity': sample.proximity,
+      if (sample.judgeAction != null) 'judgeAction': sample.judgeAction,
+      if (sample.judgeLatencyMs != null) 'judgeLatencyMs': sample.judgeLatencyMs,
+      if (sample.speakerMatch != null) 'speakerMatch': sample.speakerMatch,
+      if (sample.speakerScore != null) 'speakerScore': sample.speakerScore,
       'ts': DateTime.now().toIso8601String(),
     };
     await File('${dir.path}/samples.jsonl').writeAsString('${jsonEncode(record)}\n', mode: FileMode.append);
@@ -222,7 +232,13 @@ class VoiceCallSession {
     // Hung up while they were loading: nothing of this call starts.
     if (_disposed) return;
     _acousticCapture = saved.acousticCapture;
-    _call.tuning = VoiceTuning(enabled: _isAndroid && saved.phase3Realtime);
+    if (_isAndroid) unawaited(_container.read(voiceprintProvider.notifier).refresh());
+    _call.tuning = VoiceTuning(
+      enabled: _isAndroid && saved.phase3Realtime,
+      fastSlowGate: _isAndroid,
+      idleFarFieldGuard: _isAndroid && saved.idleFarFieldGuard,
+      voiceprintGuard: _isAndroid && saved.voiceprintGuard,
+    );
     final pcm = _container.read(streamingPcmCaptureProvider);
     final asr = _container.read(streamingAsrProvider);
     // Asked for while the call starts; a probe that fails means no captions,

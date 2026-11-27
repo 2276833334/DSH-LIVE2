@@ -37,12 +37,83 @@ const _commandAliases = <String, String>{
   '别练了': '别念了',
   '别念啦': '别念了',
   '分念了': '别念了',
+  '别晾了': '别念了',
+  '别唸了': '别念了',
+  '别粘了': '别念了',
+  '停止播報': '停止播报',
+  '不用念了': '别念了',
   '查到那了': '查到哪了',
   '查到哪啦': '查到哪了',
   '别做啦': '别做了',
+  '别查啦': '别查了',
+  '别搜啦': '别搜了',
   '取消任物': '取消任务',
   '停一夏': '停一下',
+  '等一夏': '等一下',
 };
+
+/// Protocol-layer quick intent classification for a recognized utterance.
+enum QuickCallIntent { none, hush, stop, resume, backchannel, taskProgress, cancelTask }
+
+/// Fast, local protocol-layer intent classifier.
+QuickCallIntent classifyQuickIntent(
+  String text, {
+  VoiceTuning tuning = const VoiceTuning(),
+  bool hasActiveTask = false,
+  bool speaking = false,
+}) {
+  if (text.trim().isEmpty) return QuickCallIntent.none;
+  if (stopReading(text, tuning: tuning)) return QuickCallIntent.hush;
+  if (hasActiveTask && cancelsTask(text, tuning: tuning)) return QuickCallIntent.cancelTask;
+  if (hasActiveTask && asksTaskProgress(text, tuning: tuning)) return QuickCallIntent.taskProgress;
+  if (speaking && asksResume(text)) return QuickCallIntent.resume;
+  final over = overWords(text, tuning: tuning);
+  if (over == OverWords.stop) return QuickCallIntent.stop;
+  if (over == OverWords.backchannel) return QuickCallIntent.backchannel;
+  return QuickCallIntent.none;
+}
+
+final _singleStopPrefix = RegExp(r'^停[\s，,。\.！!？?、；;]');
+
+/// Fast-channel emergency stop check on live captions during AI playback.
+///
+/// Only triggers on explicit emergency stop, hush, or active-task cancel
+/// commands (exact or one-breath prefix), never on arbitrary 4+ runes.
+bool fastEmergencyStopCaption(
+  String text, {
+  VoiceTuning tuning = const VoiceTuning(),
+  bool hasActiveTask = false,
+}) {
+  final raw = text.trim();
+  if (raw.isEmpty) return false;
+  if (stopReading(raw, tuning: tuning)) return true;
+  if (overWords(raw, tuning: tuning) == OverWords.stop) return true;
+  if (hasActiveTask && cancelsTask(raw, tuning: tuning)) return true;
+
+  final active = tuning.active;
+  final plain = raw.toLowerCase().replaceAll(_noise, '').trim();
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+
+  if (_singleStopPrefix.hasMatch(raw)) return true;
+
+  final candidates = <String>[
+    ...active.stop,
+    ...active.hush,
+    if (hasActiveTask) ...active.cancelTask,
+  ];
+  for (final candidate in candidates) {
+    final w = candidate.toLowerCase().replaceAll(' ', '');
+    if (w.length < 2) continue;
+    final isAscii = RegExp(r'^[a-z0-9]+$').hasMatch(w);
+    if (isAscii) {
+      if (plain == w || plain.startsWith('$w ')) return true;
+    } else if (tight.startsWith(w)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool _matchesCommand(String tight, String plain, List<String> list, {int minFuzzyLen = 4}) {
   if (list.contains(tight) || list.contains(plain)) return true;
