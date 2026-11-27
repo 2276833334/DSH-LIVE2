@@ -79,6 +79,12 @@ class OpenAiVoiceCloud implements VoiceCloud {
       ..fields['model'] = settings.model.trim()
       ..fields['response_format'] = 'json'
       ..files.add(http.MultipartFile.fromBytes('file', wav, filename: 'speech.wav'));
+    if (settings.language.trim().isNotEmpty) {
+      request.fields['language'] = settings.language.trim();
+    }
+    if (settings.prompt.trim().isNotEmpty) {
+      request.fields['prompt'] = settings.prompt.trim();
+    }
     if (settings.key.trim().isNotEmpty) {
       // Never a key in the clear over the network.
       if (!cloudBaseSafe(base)) throw const DeepSeekSpeechError(DeepSeekSpeechFailure.insecure);

@@ -1,0 +1,5 @@
+{"sample_id":"s01","routeOut":"speaker","env":"quiet","echoCancelled":true,"gate":"neural","liveCaption":"今天天气怎么样","rawText":"今天天气怎么样","goldText":"今天天气怎么样","action":"chat","expectedAction":"chat"}
+{"sample_id":"s02","routeOut":"speaker","env":"quiet","echoCancelled":true,"gate":"neural","liveCaption":"打开夸克查营业时间","rawText":"打开跨克查营业时间","goldText":"打开夸克查营业时间","action":"task","expectedAction":"task"}
+{"sample_id":"s03","routeOut":"speaker","env":"quiet","echoCancelled":true,"gate":"neural","liveCaption":"好的我来详细说一说","rawText":"好的我来详细说一索","goldText":"好的我来详细说一说","action":"echo","expectedAction":"echo"}
+{"sample_id":"s04","routeOut":"earpiece","env":"quiet","echoCancelled":true,"gate":"neural","liveCaption":"别念了","rawText":"别念了","goldText":"别念了","action":"hush","expectedAction":"hush"}
+{"sample_id":"s05","routeOut":"bluetooth","env":"noisy","echoCancelled":false,"gate":"energy","liveCaption":"","rawText":"","goldText":"","action":"cough_skip","expectedAction":"cough_skip"}

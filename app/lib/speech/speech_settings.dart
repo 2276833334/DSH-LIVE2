@@ -55,16 +55,24 @@ final companionEffectiveVoiceProvider = Provider<CompanionVoiceSettings?>((ref) 
 /// An OpenAI-compatible `/audio/transcriptions` service (OpenAI's Whisper,
 /// SiliconFlow's SenseVoice, Groq, most self-hosted Whisper servers).
 class CloudAsrSettings {
-  const CloudAsrSettings({this.base = '', this.key = '', this.model = ''});
+  const CloudAsrSettings({this.base = '', this.key = '', this.model = '', this.language = '', this.prompt = ''});
 
   final String base;
   final String key;
   final String model;
+  final String language;
+  final String prompt;
 
   bool get configured => base.trim().isNotEmpty && model.trim().isNotEmpty;
 
-  CloudAsrSettings copyWith({String? base, String? key, String? model}) =>
-      CloudAsrSettings(base: base ?? this.base, key: key ?? this.key, model: model ?? this.model);
+  CloudAsrSettings copyWith({String? base, String? key, String? model, String? language, String? prompt}) =>
+      CloudAsrSettings(
+        base: base ?? this.base,
+        key: key ?? this.key,
+        model: model ?? this.model,
+        language: language ?? this.language,
+        prompt: prompt ?? this.prompt,
+      );
 }
 
 class CloudAsrController extends Notifier<CloudAsrSettings> {
@@ -87,6 +95,8 @@ class CloudAsrController extends Notifier<CloudAsrSettings> {
       var next = CloudAsrSettings(
         base: json is Map && json['base'] is String ? json['base'] as String : '',
         model: json is Map && json['model'] is String ? json['model'] as String : '',
+        language: json is Map && json['language'] is String ? json['language'] as String : '',
+        prompt: json is Map && json['prompt'] is String ? json['prompt'] as String : '',
       );
       try {
         next = next.copyWith(key: await _secure.read(key: _secretKey) ?? '');
@@ -110,7 +120,15 @@ class CloudAsrController extends Notifier<CloudAsrSettings> {
     final before = state;
     state = next;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_plainKey, jsonEncode({'base': next.base.trim(), 'model': next.model.trim()}));
+    await prefs.setString(
+      _plainKey,
+      jsonEncode({
+        'base': next.base.trim(),
+        'model': next.model.trim(),
+        if (next.language.trim().isNotEmpty) 'language': next.language.trim(),
+        if (next.prompt.trim().isNotEmpty) 'prompt': next.prompt.trim(),
+      }),
+    );
     if (before.key != next.key) {
       try {
         await _secure.write(key: _secretKey, value: next.key.trim());
