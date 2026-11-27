@@ -1139,17 +1139,6 @@ class VoiceCallController extends ChangeNotifier {
     return matched > 0 ? i : null;
   }
 
-  /// 四期: [heard] — a voice's own count of what it said — as what the person has
-  /// heard of [_reply]. The voice began at [from], so the two are read together;
-  /// a reply that does not hold [heard] at [from] says nothing about it, and the
-  /// voice's own text stands as it is (nothing is claimed then).
-  String _heardInReply(String heard, int? from) {
-    if (from == null) return heard;
-    final end = _matchPrefixEnd(_reply, heard, from);
-    if (end == null) return heard;
-    return _reply.substring(0, end);
-  }
-
   /// 四期: what she has said of [_reply], as the reply's own prefix. A voice made
   /// for part of the reply counts from its own first word, so its count is put
   /// back at the base it began at; a count that does not sit there never pushes

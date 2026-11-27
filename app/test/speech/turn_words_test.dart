@@ -68,4 +68,15 @@ void main() {
     expect(asksTaskProgress('查到哪了', tuning: tuning), isTrue);
     expect(cancelsTask('别做了', tuning: tuning), isTrue);
   });
+
+  test('offline fuzzy command matching tolerates 1-char ASR slips on >=3 char commands without false triggers', () {
+    expect(stopReading('别练了'), isTrue);
+    expect(asksTaskProgress('查到那了'), isTrue);
+    expect(cancelsTask('取消任物'), isTrue);
+    expect(overWords('停一夏'), OverWords.stop);
+    // Negative: ordinary speech and short words must not false-trigger.
+    expect(overWords('今天停电了'), OverWords.speech);
+    expect(overWords('我要继续'), OverWords.speech);
+    expect(stopReading('别'), isFalse);
+  });
 }

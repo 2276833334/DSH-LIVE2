@@ -33,6 +33,30 @@ enum OverWords {
 
 final _noise = RegExp(r'[^\p{L}\p{N} ]', unicode: true);
 
+const _commandAliases = <String, String>{
+  '别练了': '别念了',
+  '别念啦': '别念了',
+  '查到那了': '查到哪了',
+  '查到哪啦': '查到哪了',
+  '别做啦': '别做了',
+  '取消任物': '取消任务',
+  '停一夏': '停一下',
+};
+
+bool _matchesCommand(String tight, String plain, List<String> list, {int minFuzzyLen = 4}) {
+  if (list.contains(tight) || list.contains(plain)) return true;
+  final aliased = _commandAliases[tight];
+  if (aliased != null && list.contains(aliased)) return true;
+  if (tight.length < minFuzzyLen) return false;
+  for (final candidate in list) {
+    final w = candidate.replaceAll(' ', '');
+    if (w.length < minFuzzyLen) continue;
+    if ((tight.length - w.length).abs() > 1) continue;
+    if (_boundedEditDistance(tight, w, 0, w.length, 1) <= 1) return true;
+  }
+  return false;
+}
+
 /// [text] (recognized) taken as said over the voice, by [tuning] — or, when it
 /// is off, by phase 2's words.
 OverWords overWords(String text, {VoiceTuning tuning = const VoiceTuning()}) {
@@ -40,7 +64,12 @@ OverWords overWords(String text, {VoiceTuning tuning = const VoiceTuning()}) {
   final plain = text.toLowerCase().replaceAll(_noise, '').trim();
   if (plain.isEmpty) return OverWords.backchannel;
   final tight = plain.replaceAll(' ', '');
-  if (active.stop.contains(tight) || active.stop.contains(plain)) return OverWords.stop;
+  if (!stopReading(text, tuning: tuning) &&
+      !asksTaskProgress(text, tuning: tuning) &&
+      !cancelsTask(text, tuning: tuning) &&
+      _matchesCommand(tight, plain, active.stop, minFuzzyLen: 4)) {
+    return OverWords.stop;
+  }
   // Made only of agreement sounds, in any run: 嗯嗯、对对对、好的好的、ok ok.
   var rest = tight;
   while (rest.isNotEmpty) {
@@ -57,7 +86,7 @@ bool asksTaskProgress(String text, {VoiceTuning tuning = const VoiceTuning()}) {
   final plain = text.toLowerCase().replaceAll(_noise, '').trim();
   if (plain.isEmpty) return false;
   final tight = plain.replaceAll(' ', '');
-  return active.progress.contains(tight) || active.progress.contains(plain);
+  return _matchesCommand(tight, plain, active.progress);
 }
 
 /// [text] (recognized) asks the phone task to stop (别做了、取消任务).
@@ -66,7 +95,7 @@ bool cancelsTask(String text, {VoiceTuning tuning = const VoiceTuning()}) {
   final plain = text.toLowerCase().replaceAll(_noise, '').trim();
   if (plain.isEmpty) return false;
   final tight = plain.replaceAll(' ', '');
-  return active.cancelTask.contains(tight) || active.cancelTask.contains(plain);
+  return _matchesCommand(tight, plain, active.cancelTask);
 }
 
 // 四期: 继续 asks her to take the reading up again where it stopped. Kept out
@@ -180,5 +209,5 @@ bool stopReading(String text, {VoiceTuning tuning = const VoiceTuning()}) {
   final plain = text.toLowerCase().replaceAll(_noise, '').trim();
   if (plain.isEmpty) return false;
   final tight = plain.replaceAll(' ', '');
-  return active.hush.contains(tight) || active.hush.contains(plain);
+  return _matchesCommand(tight, plain, active.hush);
 }

@@ -181,10 +181,16 @@ void main() {
         '打开夸克下载营业时间表格',
         '打开夸克，把官网的营业时间填到表单里',
         '用浏览器查一下营业时间然后下单',
+        '别用浏览器查官网了，直接说',
         '',
       ]) {
         expect(browserTaskRequest(said), isNull, reason: said);
       }
+    });
+
+    test('tolerates browser ASR homophones and natural public queries', () {
+      expect(browserTaskRequest('打开跨克查一下营业时间')?.app, '夸克');
+      expect(browserTaskRequest('用夸克搜一下今天迪士尼门票多少钱')?.app, '夸克');
     });
   });
 

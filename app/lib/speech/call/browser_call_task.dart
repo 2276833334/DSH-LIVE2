@@ -183,11 +183,14 @@ const _browsers = <String, String>{
   'browser': '浏览器',
 };
 
-/// A public page it is fine to look at: 营业时间, 官网, 公开页面.
+/// A public page it is fine to look at: 营业时间, 官网, 公开页面, plus common public query nouns.
 const _publics = [
   '公开页面', '公开网页', '公开的内容', '公开内容', '官网', '营业时间', '开放时间', '营业', '价格页', '公开资料', //
+  '门票', '价格', '电话', '地址', '路线', '参数', '时刻表', '航班', '汇率', '金价', '百科', '文档', '网页', '页面', '资料', '介绍', '攻略', '天气', //
   'openinghours', 'businesshours', 'publicpage', 'official site', 'officialsite',
 ];
+
+const _negations = ['别用', '不要用', '不用打开', '别打开', '不要打开'];
 
 /// Reading, not doing: 查、搜索、看一眼.
 const _reads = [
@@ -243,7 +246,10 @@ final class BrowserTaskRequest {
 BrowserTaskRequest? browserTaskRequest(String text) {
   final plain = _plain(text);
   if (plain.isEmpty) return null;
-  final tight = plain.replaceAll(' ', '');
+  final tight = plain.replaceAll(' ', '').replaceAll('跨克', '夸克').replaceAll('夸客', '夸克');
+  for (final neg in _negations) {
+    if (tight.contains(neg)) return null;
+  }
   for (final word in _refused) {
     if (tight.contains(word) || plain.contains(word)) return null;
   }
