@@ -36,6 +36,7 @@ final _noise = RegExp(r'[^\p{L}\p{N} ]', unicode: true);
 const _commandAliases = <String, String>{
   '别练了': '别念了',
   '别念啦': '别念了',
+  '分念了': '别念了',
   '查到那了': '查到哪了',
   '查到哪啦': '查到哪了',
   '别做啦': '别做了',
@@ -95,7 +96,14 @@ bool cancelsTask(String text, {VoiceTuning tuning = const VoiceTuning()}) {
   final plain = text.toLowerCase().replaceAll(_noise, '').trim();
   if (plain.isEmpty) return false;
   final tight = plain.replaceAll(' ', '');
-  return _matchesCommand(tight, plain, active.cancelTask);
+  if (_matchesCommand(tight, plain, active.cancelTask)) return true;
+  if (tight.length <= 12) {
+    for (final candidate in active.cancelTask) {
+      final w = candidate.replaceAll(' ', '');
+      if (w.length >= 3 && tight.contains(w)) return true;
+    }
+  }
+  return false;
 }
 
 // 四期: 继续 asks her to take the reading up again where it stopped. Kept out

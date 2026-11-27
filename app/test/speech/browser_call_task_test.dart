@@ -1414,5 +1414,60 @@ void main() {
       expect(client.prompts, hasLength(2), reason: '两个任务各一次，断链不重发');
       runner.dispose();
     });
+
+    test('v2: cancel kills both native task and running agent session, and suppresses progress spam', () async {
+      await make(live: true);
+      final runner = BrowserCallTaskRunner(container, cancelWait: const Duration(seconds: 30));
+      final watched = <String>[];
+      runner.progress.listen(watched.add);
+      runner.observeProgress(true);
+      await runner.take('打开夸克，查公开页面上的营业时间');
+      await settle();
+      chat.emit(ChatState(loading: false, running: true, items: [tool('mcp__phone__screen', ToolStatus.running)]));
+      await settle();
+      native.push({
+        ...phone.phoneStatus(),
+        'taskProtocol': 1,
+        'tasks': [
+          {'id': 4, 'sessionId': 'task-session', 'active': true},
+        ],
+      });
+      await settle();
+      // Routine mcp__phone__screen does not spam proactive progress, while status reads clean Chinese.
+      expect(runner.status, contains('查看屏幕'));
+      expect(runner.status, isNot(contains('mcp__')));
+      final countBeforeCancel = watched.length;
+
+      expect(await runner.take('你别查了，先。'), '正在取消。');
+      await settle();
+      expect(native.callsOf('stopTask'), hasLength(1));
+      expect(client.cancelled, ['task-session'], reason: 'active LLM session must be cancelled too');
+      // Even if a tool status arrives while cancelling, no progress is spoken.
+      chat.emit(ChatState(loading: false, running: true, items: [tool('mcp__phone__click', ToolStatus.succeeded)]));
+      await settle();
+      expect(watched, hasLength(countBeforeCancel));
+      runner.dispose();
+    });
+
+    test('v2: mcp tool names map to clean Chinese and only awaitingApproval triggers proactive progress', () async {
+      await make(live: true);
+      final runner = BrowserCallTaskRunner(container);
+      final watched = <String>[];
+      runner.progress.listen(watched.add);
+      runner.observeProgress(true);
+      await runner.take('打开夸克，查公开页面上的营业时间');
+      await settle();
+      watched.clear();
+
+      chat.emit(ChatState(loading: false, running: true, items: [tool('mcp__phone__click', ToolStatus.running)]));
+      await settle();
+      expect(runner.status, contains('点击页面'));
+      expect(watched, isEmpty);
+
+      chat.emit(ChatState(loading: false, running: true, items: [tool('mcp__phone__input', ToolStatus.awaitingApproval)]));
+      await settle();
+      expect(watched.single, contains('等你确认输入内容'));
+      runner.dispose();
+    });
   });
 }

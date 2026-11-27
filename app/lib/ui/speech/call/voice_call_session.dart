@@ -17,7 +17,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show ValueChanged;
+import 'package:flutter/foundation.dart' show ChangeNotifier, ValueChanged;
+import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
@@ -27,6 +28,7 @@ import '../../../companion/companion_voice_source.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/android_features.dart' show operatingSystemProvider;
 import '../../../state/app_notes.dart';
+import '../../../state/notify_state.dart';
 import '../../../state/streaming_asr_model_state.dart';
 import '../../../state/streaming_asr_state.dart';
 import '../../../state/streaming_pcm_state.dart';
@@ -50,7 +52,7 @@ import 'call_visuals.dart';
 
 /// One call, and everything that keeps it going outside its page.
 class VoiceCallSession {
-  VoiceCallSession(this._container, this.conversation) {
+  VoiceCallSession(this._container, this.conversation, {this.title = '', this.onEnded}) {
     _call = VoiceCallController(
       audio: _audio,
       conversation: conversation,
@@ -101,6 +103,13 @@ class VoiceCallSession {
 
   /// Where this call's messages go and its replies come from.
   final CallConversation conversation;
+  final void Function(VoiceCallSession)? onEnded;
+
+  String title;
+  bool _minimized = false;
+  bool get minimized => _minimized;
+  int get viewCount => _views.length;
+  void setMinimized(bool value) => _minimized = value;
 
   late final VoiceCallController _call;
 
@@ -313,6 +322,7 @@ class VoiceCallSession {
     for (final page in List.of(_arrivals)) {
       page(phase);
     }
+    if (phase == CallPhase.ended) onEnded?.call(this);
   }
 
   void _wentAway(AppLifecycleState state) {
@@ -346,23 +356,40 @@ class VoiceCallSession {
 /// One at a time: the microphone has a single owner, so a page for another
 /// conversation closes the call before it opens its own rather than leaving two
 /// fighting over the recording (the old page's taps then find nothing to drive).
-class VoiceCallSessions {
+class VoiceCallSessions extends ChangeNotifier {
   VoiceCallSessions(this._container);
 
   final ProviderContainer _container;
   VoiceCallSession? _live;
+  bool _disposed = false;
 
   /// The active call session, if any.
   VoiceCallSession? get current => _live;
 
-  /// The call with [conversation], started if this is the first page to ask.
-  VoiceCallSession open(CallConversation conversation) {
+  /// The active call session when minimized into the floating bar.
+  VoiceCallSession? get minimizedSession {
     final live = _live;
-    if (live != null && identical(live.conversation, conversation)) return live;
+    if (live == null || !live.minimized || live.call.phase == CallPhase.ended) return null;
+    return live;
+  }
+
+  /// The call with [conversation], started if this is the first page to ask.
+  VoiceCallSession open(CallConversation conversation, {String? title}) {
+    final live = _live;
+    if (live != null && identical(live.conversation, conversation)) {
+      if (title != null && title.isNotEmpty) live.title = title;
+      if (live.minimized) {
+        live.setMinimized(false);
+        _notify();
+      }
+      return live;
+    }
     // Nothing is taken over: the call that was up ends first.
     _live = null;
     live?.dispose();
-    return _live = VoiceCallSession(_container, conversation);
+    final created = _live = VoiceCallSession(_container, conversation, title: title ?? '', onEnded: _onSessionEnded);
+    _notify();
+    return created;
   }
 
   /// The call with [conversation] if that is the one up; null otherwise.
@@ -371,22 +398,80 @@ class VoiceCallSessions {
     return live != null && identical(live.conversation, conversation) ? live : null;
   }
 
+  /// Minimizes the call for [conversation] into the floating bar without hanging up.
+  void minimize(CallConversation conversation) {
+    final live = _live;
+    if (live == null || !identical(live.conversation, conversation)) return;
+    if (live.call.phase == CallPhase.ended || live.minimized) return;
+    live.setMinimized(true);
+    _notify();
+  }
+
+  /// Minimizes whichever call is currently active, if any.
+  bool minimizeActive() {
+    final live = _live;
+    if (live == null || live.call.phase == CallPhase.ended) return false;
+    if (!live.minimized) {
+      live.setMinimized(true);
+      _notify();
+    }
+    return true;
+  }
+
+  /// Ends and disposes the active call (used by the floating bar's hang-up button).
+  void endActive() {
+    final live = _live;
+    if (live == null) return;
+    _live = null;
+    live.setMinimized(false);
+    live.call.hangUp();
+    live.dispose();
+    _container.read(callChatProvider.notifier).set(null);
+    _notify();
+  }
+
   /// The page is leaving: its call is hung up (its own dispose hangs up).
   ///
-  /// Nothing happens while another page still shows the same call: the call is
-  /// the app's, and the page closing over it is not the person leaving it.
+  /// Nothing happens while another page still shows the same call, or while the
+  /// call is minimized into the floating bar.
   void release(CallConversation conversation) {
     final live = _live;
     if (live == null || !identical(live.conversation, conversation)) return;
-    if (live.watched) return;
+    if (live.watched || (live.minimized && live.call.phase != CallPhase.ended)) return;
     _live = null;
     live.dispose();
+    _notify();
   }
 
+  void _onSessionEnded(VoiceCallSession session) {
+    if (_disposed || !identical(_live, session)) return;
+    if (session.minimized) {
+      session.setMinimized(false);
+      _live = null;
+      session.dispose();
+      _container.read(callChatProvider.notifier).set(null);
+    }
+    _notify();
+  }
+
+  void _notify() {
+    if (_disposed) return;
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed) notifyListeners();
+      });
+    } else {
+      notifyListeners();
+    }
+  }
+
+  @override
   void dispose() {
+    _disposed = true;
     final live = _live;
     _live = null;
     live?.dispose();
+    super.dispose();
   }
 }
 

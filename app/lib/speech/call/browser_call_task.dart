@@ -448,11 +448,14 @@ class BrowserTaskTracker {
     }
   }
 
+  bool _stepUrgent = false;
+
   void beginSubmitting() {
     if (busy) return;
     _session = null;
     _native = null;
     _step = null;
+    _stepUrgent = false;
     _wait = null;
     _waitingNow = false;
     _result = null;
@@ -667,16 +670,21 @@ class BrowserTaskTracker {
   }
 
   /// One step the task's session actually published (a tool call, its state).
-  void onStep(String step) {
+  void onStep(String step, {bool urgent = false}) {
     if (!tracked || _terminal) return;
-    _applyStep(step);
-    _publish();
+    _applyStep(step, urgent: urgent);
+    if (urgent) {
+      _publish();
+    } else {
+      _publishState();
+    }
   }
 
-  void _applyStep(String step) {
+  void _applyStep(String step, {bool urgent = false}) {
     final text = step.trim();
     if (text.isEmpty) return;
     _step = text;
+    _stepUrgent = urgent;
     _waitingNow = false;
     if (_stage == BrowserTaskStage.waiting) _stage = BrowserTaskStage.running;
   }
@@ -771,7 +779,10 @@ class BrowserTaskTracker {
   void _publish() {
     // 四期: the page's state follows every change, watched or not.
     _publishState();
-    if (!_observing || _terminal || !tracked) return;
+    if (!_observing || _terminal || !tracked || _cancelAsked) return;
+    if (_stage == BrowserTaskStage.running && _heldTerminal == null && !_waitingNow && _step != null && !_stepUrgent) {
+      return;
+    }
     final line = progress;
     if (line == null || line == _lastProgress) return;
     _lastProgress = line;
@@ -1063,7 +1074,7 @@ class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTas
     for (final item in state.items) {
       if (item is! ToolChatItem || item.name.isEmpty) continue;
       final step = _stepOf(item);
-      if (step != null) _tracker.onStep(step);
+      if (step != null) _tracker.onStep(step, urgent: item.status == ToolStatus.awaitingApproval);
     }
     // What the agent is still writing is not its answer: only a settled
     // message is taken as one.
@@ -1075,22 +1086,50 @@ class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTas
     _tracker.onSession(running: state.running);
   }
 
+  static String _toolLabel(String rawName) {
+    if (!rawName.startsWith('mcp__')) return rawName;
+    final lower = rawName.toLowerCase();
+    if (lower.contains('screen') || lower.contains('snapshot') || lower.contains('capture') || lower.contains('view')) {
+      return '查看屏幕';
+    }
+    if (lower.contains('click') || lower.contains('tap') || lower.contains('press')) {
+      return '点击页面';
+    }
+    if (lower.contains('swipe') || lower.contains('scroll') || lower.contains('drag')) {
+      return '滑动页面';
+    }
+    if (lower.contains('input') || lower.contains('type') || lower.contains('text')) {
+      return '输入内容';
+    }
+    if (lower.contains('open') || lower.contains('launch') || lower.contains('start')) {
+      return '打开应用';
+    }
+    if (lower.contains('back') || lower.contains('home')) {
+      return '切换页面';
+    }
+    if (lower.contains('wait') || lower.contains('sleep')) {
+      return '等待页面加载';
+    }
+    return '操作手机';
+  }
+
   static String? _stepOf(ToolChatItem item) {
+    final label = _toolLabel(item.name);
     switch (item.status) {
       case ToolStatus.running:
-        return '正在执行${item.name}';
+        return '正在执行$label';
       case ToolStatus.streaming:
         return null;
       case ToolStatus.awaitingApproval:
-        return '在手机上等你确认${item.name}';
+        return '在手机上等你确认$label';
       case ToolStatus.succeeded:
-        return '${item.name}已完成';
+        return '$label已完成';
       case ToolStatus.failed:
-        return '${item.name}没有成功';
+        return '$label没有成功';
       case ToolStatus.denied:
-        return '${item.name}被拒绝了';
+        return '$label被拒绝了';
       case ToolStatus.cancelled:
-        return '${item.name}被中断了';
+        return '$label被中断了';
     }
   }
 
@@ -1111,6 +1150,14 @@ class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTas
         final ok = await _container.read(phoneProvider.notifier).stopTask(taskId: id);
         if (_disposed) return;
         _tracker.onStopReceipt(ok: ok, cancel: cancel);
+        final session = _session;
+        final owner = _client;
+        if (session != null &&
+            owner != null &&
+            _sameClient(owner) &&
+            _container.read(chatProvider(session)).running) {
+          unawaited(owner.cancel(session).catchError((Object _) {}));
+        }
         return;
       }
       final session = _session;

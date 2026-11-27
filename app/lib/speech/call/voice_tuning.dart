@@ -84,9 +84,10 @@ const _progressWords = [
   'where is it', 'how is it going', 'any progress',
 ];
 
-// 别做了 / 取消任务: stop the phone task itself. Phase 2's list, unchanged.
+// 别做了 / 取消任务: stop the phone task itself.
 const _cancelTaskWords = [
-  '别做了', '不用做了', '取消任务', '取消这个任务', '停下这个任务', '把它停了', '停掉这个任务', //
+  '别做了', '不用做了', '别查了', '不用查了', '不查了', '别搜了', '不用搜了', '停止查询', '停掉查询', '先别查了', '别管了', //
+  '取消任务', '取消这个任务', '停下这个任务', '把它停了', '停掉这个任务', //
   'cancel the task', 'stop the task', 'cancel it',
 ];
 

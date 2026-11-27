@@ -185,12 +185,12 @@ class NeuralGate(
     companion object {
         const val RATE = 16000
         const val WINDOW_SAMPLES = RATE * 8
-        const val THRESHOLD = 0.5f
-        const val PLAY_THRESHOLD = 0.7f
-        const val PLAY_NO_AEC_THRESHOLD = 0.85f
+        const val THRESHOLD = 0.42f
+        const val PLAY_THRESHOLD = 0.60f
+        const val PLAY_NO_AEC_THRESHOLD = 0.78f
         private const val END_THRESHOLD = 0.5f
         private const val START_SAMPLES = RATE * 120 / 1000
-        private const val PLAY_START_SAMPLES = RATE * 200 / 1000
+        private const val PLAY_START_SAMPLES = RATE * 140 / 1000
         private const val CHECK_SAMPLES = RATE * 200 / 1000
         private const val PREROLL_SAMPLES = RATE * 300 / 1000
         private const val MAX_SAMPLES = RATE * 110

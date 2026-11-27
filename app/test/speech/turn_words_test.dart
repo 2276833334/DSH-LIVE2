@@ -71,6 +71,7 @@ void main() {
 
   test('offline fuzzy command matching tolerates 1-char ASR slips on >=3 char commands without false triggers', () {
     expect(stopReading('别练了'), isTrue);
+    expect(stopReading('分念了'), isTrue);
     expect(asksTaskProgress('查到那了'), isTrue);
     expect(cancelsTask('取消任物'), isTrue);
     expect(overWords('停一夏'), OverWords.stop);
@@ -78,5 +79,12 @@ void main() {
     expect(overWords('今天停电了'), OverWords.speech);
     expect(overWords('我要继续'), OverWords.speech);
     expect(stopReading('别'), isFalse);
+  });
+
+  test('natural Chinese task cancel phrases match short filler sentences without matching long chat', () {
+    for (final said in ['别查了', '不用查了', '别搜了', '你别查了，先。', '算了不用查了']) {
+      expect(cancelsTask(said), isTrue, reason: said);
+    }
+    expect(cancelsTask('我今天想去迪士尼但是你先别查了等我吃完饭再说吧'), isFalse);
   });
 }

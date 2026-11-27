@@ -13,6 +13,7 @@ import 'package:dsh_app/state/app_notes.dart';
 import 'package:dsh_app/state/voice_state.dart';
 import 'package:dsh_app/ui/speech/call/call_backdrop.dart';
 import 'package:dsh_app/ui/speech/call/call_parts.dart';
+import 'package:dsh_app/ui/speech/call/voice_call_mini_bar.dart';
 import 'package:dsh_app/ui/speech/call/voice_call_session.dart';
 import 'package:dsh_app/ui/speech/voice_call_page.dart';
 import 'package:dsh_app/state/android_features.dart' show operatingSystemProvider;
@@ -906,6 +907,77 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 10));
     expect(again.read(callSettingsProvider).backdrop, CallBackdrop.image);
     expect(again.read(callSettingsProvider).image, '/x/backdrop-1.jpg');
+  });
+
+  testWidgets('minimize keeps call alive in VoiceCallMiniBar, tap restores, hang up ends once', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final audio = FakeAudio();
+    final conversation = FakeConversation();
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      testApp(
+        Navigator(
+          key: navigator,
+          onGenerateRoute: (_) => MaterialPageRoute<void>(
+            builder: (context) => Scaffold(
+              body: Stack(
+                children: [
+                  const VoiceCallMiniHost(),
+                  Center(
+                    child: TextButton(
+                      onPressed: () => Navigator.of(context).push(
+                        voiceCallRoute(context, title: '周末去哪儿玩', conversation: conversation),
+                      ),
+                      child: const Text('open'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        overrides: [
+          speechAudioProvider.overrideWithValue(audio),
+          callRecognizerProvider.overrideWithValue(() async => FakeCloud('测试')),
+          voiceBridgeProvider.overrideWithValue(FakeVoiceBridge()),
+          deepSeekSpeechProvider.overrideWithValue(() async => FakeDeepSeek()),
+        ],
+      ),
+    );
+    await openCallPage(tester);
+    final container = ProviderScope.containerOf(tester.element(find.byType(VoiceCallPage)));
+    final session = container.read(voiceCallSessionsProvider).of(conversation)!;
+    final call = session.call;
+
+    await tester.tap(find.byKey(const ValueKey('call-minimize')));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.byType(VoiceCallPage), findsNothing);
+    expect(audio.calls, isNot(contains('callStop')));
+    expect(find.byKey(const ValueKey('mini-call-pill')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('mini-call-pill')));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.byType(VoiceCallPage), findsOneWidget);
+    expect(identical(container.read(voiceCallSessionsProvider).of(conversation)!.call, call), isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('call-minimize')));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.byKey(const ValueKey('mini-call-pill')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('mini-call-hang-up')));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(audio.calls.where((c) => c == 'callStop').length, 1);
+    expect(find.byKey(const ValueKey('mini-call-pill')), findsNothing);
+    expect(container.read(voiceCallSessionsProvider).of(conversation), isNull);
   });
 }
 

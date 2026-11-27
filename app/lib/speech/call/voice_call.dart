@@ -738,8 +738,10 @@ class VoiceCallController extends ChangeNotifier {
     // Said over her (she may already have stopped, if they talked on).
     final over = _over || _cutAt != null;
     // Too short to be words (a cough, a knock), measured on net speech duration when available.
+    // Never cough-skip when live captions already heard words.
+    final minDuration = speechDuration != null ? const Duration(milliseconds: 150) : const Duration(milliseconds: 350);
     final activeDuration = speechDuration ?? duration;
-    if (activeDuration < const Duration(milliseconds: 350)) {
+    if (liveCaption.trim().isEmpty && activeDuration < minDuration) {
       _emitSample(wav, duration, speechDuration, liveCaption, '', 'cough_skip');
       if (_over) {
         // Too short to be words: noise, so the reading goes on (§_carryOn).

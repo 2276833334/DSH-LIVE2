@@ -40,6 +40,41 @@ import 'call/call_visuals.dart';
 import 'call/voice_call_session.dart';
 import 'speech_ui.dart';
 
+/// Route transition used when opening or restoring a [VoiceCallPage].
+Route<void> voiceCallRoute(BuildContext context, {required String title, required CallConversation conversation}) {
+  return PageRouteBuilder<void>(
+    opaque: true,
+    fullscreenDialog: true,
+    transitionDuration: AppMotion.of(context, const Duration(milliseconds: 520)),
+    reverseTransitionDuration: AppMotion.of(context, AppMotion.collapse),
+    pageBuilder: (_, _, _) => VoiceCallPage(title: title, conversation: conversation),
+    transitionsBuilder: (_, animation, _, child) {
+      final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
+      // Opening: the page rises out of the dark.
+      return FadeTransition(
+        opacity: curve,
+        child: ScaleTransition(scale: Tween(begin: 1.06, end: 1.0).animate(curve), child: child),
+      );
+    },
+  );
+}
+
+/// Restores a minimized [VoiceCallSession] back to full screen.
+Future<void> reopenVoiceCall(NavigatorState navigator, VoiceCallSession session) async {
+  if (session.call.phase == CallPhase.ended) return;
+  final container = ProviderScope.containerOf(navigator.context, listen: false);
+  await navigator.push(
+    voiceCallRoute(
+      navigator.context,
+      title: session.title.isEmpty ? appL10n.commonNewChat : session.title,
+      conversation: session.conversation,
+    ),
+  );
+  if (container.read(voiceCallSessionsProvider).minimizedSession == null) {
+    container.read(callChatProvider.notifier).set(null);
+  }
+}
+
 /// Opens a call with the main chat's conversation. [session] gives its id,
 /// creating it for a new chat; [title] heads the page.
 Future<void> openChatCall(
@@ -49,25 +84,18 @@ Future<void> openChatCall(
 }) async {
   final container = ProviderScope.containerOf(context, listen: false);
   container.read(readAloudProvider.notifier).stop();
+  final existing = container.read(voiceCallSessionsProvider).minimizedSession;
+  if (existing != null) {
+    await reopenVoiceCall(Navigator.of(context), existing);
+    return;
+  }
   await Navigator.of(context).push(
-    PageRouteBuilder<void>(
-      opaque: true,
-      fullscreenDialog: true,
-      transitionDuration: AppMotion.of(context, const Duration(milliseconds: 520)),
-      reverseTransitionDuration: AppMotion.of(context, AppMotion.collapse),
-      pageBuilder: (_, _, _) => VoiceCallPage(title: title, conversation: ChatCallConversation(container, session)),
-      transitionsBuilder: (_, animation, _, child) {
-        final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
-        // Opening: the page rises out of the dark.
-        return FadeTransition(
-          opacity: curve,
-          child: ScaleTransition(scale: Tween(begin: 1.06, end: 1.0).animate(curve), child: child),
-        );
-      },
-    ),
+    voiceCallRoute(context, title: title, conversation: ChatCallConversation(container, session)),
   );
   // Off the call: its conversation is no longer the one being heard (ChatCallConversation set it).
-  container.read(callChatProvider.notifier).set(null);
+  if (container.read(voiceCallSessionsProvider).minimizedSession == null) {
+    container.read(callChatProvider.notifier).set(null);
+  }
 }
 
 class VoiceCallPage extends ConsumerStatefulWidget {
@@ -139,7 +167,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
     // Read here, not in dispose: the app scope outlives every page.
     _sessions = ref.read(voiceCallSessionsProvider);
     _conversation = widget.conversation;
-    _session = _sessions.open(_conversation);
+    _session = _sessions.open(_conversation, title: widget.title);
     // This page is one of the pages showing the call: the call is not released
     // while another route still shows it (a page pushed over the call page).
     _session.seenBy(this);
@@ -264,6 +292,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
   void _hangUp() {
     HapticFeedback.heavyImpact();
     _call.hangUp();
+  }
+
+  void _minimize() {
+    if (_call.phase == CallPhase.ended) return;
+    HapticFeedback.selectionClick();
+    _sessions.minimize(_conversation);
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    final navigator = Navigator.of(context);
+    if (!route.isCurrent) navigator.popUntil((r) => r == route);
+    unawaited(navigator.maybePop());
   }
 
   (String, bool) _status(L10n l10n) {
@@ -428,8 +467,15 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
     final palette = CallPalette.of(theme.colorScheme, light: !dark);
     final ink = CallInk(dark: dark, child: const SizedBox());
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop && _call.phase != CallPhase.ended && _session.viewCount <= 1) {
+          _sessions.minimize(_conversation);
+        }
+      },
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
       child: CallInk(
         dark: dark,
         child: Scaffold(
@@ -493,6 +539,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
                           since: _since,
                           live: !ended && _since != null,
                           blur: keyBlur,
+                          onMinimize: ended ? null : _minimize,
                           onTranscript: _openTranscript,
                           onBackdrop: ended
                               ? null
@@ -635,6 +682,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -701,6 +749,7 @@ class _TopBar extends StatelessWidget {
     required this.since,
     required this.live,
     required this.blur,
+    required this.onMinimize,
     required this.onTranscript,
     required this.onBackdrop,
   });
@@ -709,6 +758,7 @@ class _TopBar extends StatelessWidget {
   final DateTime? since;
   final bool live;
   final bool blur;
+  final VoidCallback? onMinimize;
   final VoidCallback onTranscript;
   final VoidCallback? onBackdrop;
 
@@ -721,6 +771,14 @@ class _TopBar extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
       child: Row(
         children: [
+          _RoundKey(
+            key: const ValueKey('call-minimize'),
+            icon: Icons.keyboard_arrow_down_rounded,
+            label: '收起通话',
+            blur: blur,
+            onTap: onMinimize,
+          ),
+          const SizedBox(width: 8),
           _RoundKey(
             key: const ValueKey('call-transcript'),
             icon: AppIcons.callTranscript,

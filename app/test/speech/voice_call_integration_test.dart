@@ -160,14 +160,31 @@ void main() {
     rig.call.hangUp();
   });
 
-  test('short cough with long total duration but <350ms speechDuration skips cloud ASR', () async {
+  test('short cough with long total duration but <150ms speechDuration skips cloud ASR', () async {
     final rig = _RealOutRig();
     await rig.call.start();
     final before = rig.cloud.heard.length;
     rig.audio.emit(const SpeechStart(over: false));
-    rig.audio.emit(Utterance(_RealOutRig.wav, const Duration(milliseconds: 920), speechDuration: const Duration(milliseconds: 60)));
+    rig.audio.emit(Utterance(_RealOutRig.wav, const Duration(milliseconds: 920), speechDuration: const Duration(milliseconds: 120)));
     await pumpEventQueue();
     expect(rig.cloud.heard.length, before);
+    expect(rig.call.phase, CallPhase.listening);
+    rig.call.hangUp();
+  });
+
+  test('crisp 220ms short command like 等等 is NOT cough-skipped', () async {
+    final rig = _RealOutRig();
+    await rig.call.start();
+    await rig.say('你好');
+    rig.conversation.reply('好的，我来详细说一说今天的情况。', done: true);
+    await pumpEventQueue();
+    rig.audio.emit(PlayEvent(rig.outs.single.id, PlayPhase.start));
+
+    rig.cloud.text = '等等';
+    rig.audio.emit(const SpeechStart(over: true));
+    rig.audio.emit(Utterance(_RealOutRig.wav, const Duration(milliseconds: 800), speechDuration: const Duration(milliseconds: 220)));
+    await pumpEventQueue();
+    expect(rig.outs.single.ended, isTrue);
     expect(rig.call.phase, CallPhase.listening);
     rig.call.hangUp();
   });

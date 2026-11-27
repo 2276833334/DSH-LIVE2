@@ -41,6 +41,7 @@ import '../session/session_detail_page.dart';
 import '../settings/search/settings_search_page.dart';
 import '../settings/settings_screen.dart';
 import '../share_code/share_code_host.dart';
+import '../speech/call/voice_call_mini_bar.dart';
 import '../tavern/tavern_intake.dart';
 import '../star/star_prompt_host.dart';
 import '../theme/theme.dart';
@@ -343,6 +344,8 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
                     children: [
                       // Notifications: routes taps, raises the in-app banner (draws nothing here).
                       ChatAlertHost(onReveal: _revealChat),
+                      // Minimized voice call floating pill (draws in root overlay when minimized).
+                      const VoiceCallMiniHost(),
                       // Background running cut off by the phone, or on HarmonyOS suspended with the app:
                       // one line under the header (draws nothing here).
                       if (ref.watch(androidSystemFeaturesProvider))
