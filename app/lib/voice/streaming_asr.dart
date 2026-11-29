@@ -326,19 +326,46 @@ class _SherpaDecoder implements StreamingAsrDecoder {
       }
     }
     sherpa.initBindings();
-    final recognizer = sherpa.OnlineRecognizer(
-      sherpa.OnlineRecognizerConfig(
-        model: sherpa.OnlineModelConfig(
-          transducer: sherpa.OnlineTransducerModelConfig(
-            encoder: model.encoder,
-            decoder: model.decoder,
-            joiner: model.joiner,
+    final modelConfig = sherpa.OnlineModelConfig(
+      transducer: sherpa.OnlineTransducerModelConfig(
+        encoder: model.encoder,
+        decoder: model.decoder,
+        joiner: model.joiner,
+      ),
+      tokens: model.tokens,
+      modelType: 'zipformer',
+      numThreads: 2,
+      debug: false,
+    );
+    sherpa.OnlineRecognizer? recognizer;
+    final hasHotwords = model.hotwordsFile.isNotEmpty && File(model.hotwordsFile).existsSync();
+    if (hasHotwords) {
+      try {
+        recognizer = sherpa.OnlineRecognizer(
+          sherpa.OnlineRecognizerConfig(
+            model: sherpa.OnlineModelConfig(
+              transducer: modelConfig.transducer,
+              tokens: modelConfig.tokens,
+              modelType: modelConfig.modelType,
+              modelingUnit: 'cjkchar',
+              numThreads: modelConfig.numThreads,
+              debug: modelConfig.debug,
+            ),
+            decodingMethod: 'modified_beam_search',
+            maxActivePaths: 4,
+            hotwordsFile: model.hotwordsFile,
+            hotwordsScore: model.hotwordsScore,
+            rule2MinTrailingSilence: 1.0,
+            rule3MinUtteranceLength: 110.0,
           ),
-          tokens: model.tokens,
-          modelType: 'zipformer',
-          numThreads: 2,
-          debug: false,
-        ),
+        );
+      } catch (_) {
+        recognizer = null;
+      }
+    }
+    recognizer ??= sherpa.OnlineRecognizer(
+      sherpa.OnlineRecognizerConfig(
+        model: modelConfig,
         rule2MinTrailingSilence: 1.0,
         rule3MinUtteranceLength: 110.0,
       ),

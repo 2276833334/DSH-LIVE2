@@ -60,18 +60,23 @@ import 'package:flutter/foundation.dart';
 
 import '../../diagnostics/diagnostics_channel.dart';
 import '../../voice/speaker_voiceprint.dart';
+import '../../voice/voice_hotword_learner.dart';
 import '../speech_audio.dart';
 import '../speech_out.dart';
 import '../voice_cloud.dart';
 import 'browser_call_task.dart'
     show
+        BrowserTaskRequest,
         BrowserTaskStage,
         CallTaskProgress,
         CallTaskRunner,
         CallTaskSource,
         CallTaskState,
         CallTaskStateSource,
-        CallTaskTuning;
+        CallTaskTuning,
+        SmartCallTaskRunner,
+        isLikelySmartRouteCandidate,
+        isRefusedBrowserTaskText;
 import 'turn_words.dart';
 import 'voice_acoustics.dart';
 import 'voice_tuning.dart';
@@ -196,6 +201,9 @@ class VoiceCallController extends ChangeNotifier {
     this.onAcousticSample,
     this.turnJudge,
     this.speakerVerifier,
+    this.hotwordHintProvider,
+    this.dynamicHotwordsProvider,
+    this.onCallEndedLearn,
   });
 
   /// Talking on over her this long is taking the turn, whatever the words:
@@ -234,6 +242,17 @@ class VoiceCallController extends ChangeNotifier {
 
   /// Optional on-device owner voiceprint verifier.
   final VoiceSpeakerVerifier? speakerVerifier;
+
+  /// Optional dynamic hotword hint for the slow-channel judge.
+  final String? Function()? hotwordHintProvider;
+
+  /// Optional dynamic hotword terms for smart-route pre-filtering.
+  final Iterable<String> Function()? dynamicHotwordsProvider;
+
+  /// Optional callback invoked when the call ends with recognized utterances for hotword learning.
+  final void Function(List<CallLearningRecord> records)? onCallEndedLearn;
+
+  final _learningRecords = <CallLearningRecord>[];
 
   /// True when the fast channel stopped playback on an explicit emergency stop word.
   bool _heldByFastStop = false;
@@ -372,6 +391,10 @@ class VoiceCallController extends ChangeNotifier {
   /// The person's words as the phone hears them while they speak (live captions,
   /// when the streaming recognizer is there); the message still goes from [recognizer].
   String _live = '';
+  String _lastLiveCaption = '';
+
+  static final _wordChar = RegExp(r'[\p{L}\p{N}]', unicode: true);
+  static bool _hasMeaningfulWords(String text) => _wordChar.hasMatch(text);
 
   /// What she has said of the reply so far, while her voice carries it.
   String _said = '';
@@ -453,6 +476,7 @@ class VoiceCallController extends ChangeNotifier {
   void live(String text) {
     if (_phase == CallPhase.ended) return;
     _live = text.trim();
+    if (_live.isNotEmpty) _lastLiveCaption = _live;
     // 别念了 / 停止播报 wait for the recognized words: cutting in on them would
     // end a turn they are meant to leave running.
     if (!_over) {
@@ -693,6 +717,7 @@ class VoiceCallController extends ChangeNotifier {
         notifyListeners();
       case SpeechStart(:final over):
         _live = '';
+        _lastLiveCaption = '';
         final out = _out;
         if ((over || _phase == CallPhase.speaking) && out != null) {
           _over = true;
@@ -728,11 +753,12 @@ class VoiceCallController extends ChangeNotifier {
         // Finished before the deadline: the words decide.
         _overTimer?.cancel();
         // The live words stand in until the recognizer's come back.
-        final liveCaption = _live;
-        if (!(_over && tuning.fastSlowGate && !_heldByFastStop) && _live.isNotEmpty) {
-          _heard = _live;
+        final liveCaption = _live.isNotEmpty ? _live : _lastLiveCaption;
+        if (!(_over && tuning.fastSlowGate && !_heldByFastStop) && liveCaption.isNotEmpty) {
+          _heard = liveCaption;
         }
         _live = '';
+        _lastLiveCaption = '';
         unawaited(_recognize(wav, duration, speechDuration: speechDuration, liveCaption: liveCaption));
       case CallInfo(:final echoCancelled, :final gate):
         _echoCancelled = echoCancelled;
@@ -836,6 +862,11 @@ class VoiceCallController extends ChangeNotifier {
       return;
     }
     if (_phase == CallPhase.ended || mine != _recognizing) return;
+    if (!_hasMeaningfulWords(text) && _hasMeaningfulWords(liveCaption)) {
+      if (!_over || _takingTurn(liveCaption)) {
+        text = liveCaption.trim();
+      }
+    }
     // 别念了 / 停止播报 while a reply is being read (or still on its way): only the
     // reading stops. Judged before [_cutIn], which would end the turn and send
     // the words on as a message — and kept even when the reading happened to
@@ -868,7 +899,7 @@ class VoiceCallController extends ChangeNotifier {
     // that reaches the model. Judged only while she is being talked over, so a
     // reply that has already been read and a call without the realtime mode are
     // untouched.
-    if (taken == OverWords.speech && _over && text.trim().isNotEmpty && !_takingTurn(text)) {
+    if (taken == OverWords.speech && _over && _hasMeaningfulWords(text) && !_takingTurn(text)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'echo');
       _carryOn(resume: true);
       return;
@@ -876,7 +907,7 @@ class VoiceCallController extends ChangeNotifier {
     // The phone task the call follows: its request, 查到哪了 and 别做了 are the
     // task's, never the chat's. Judged before [_cutIn], which would end the
     // conversation's turn — the task is not that turn, and it keeps running.
-    if (taken == OverWords.speech && text.trim().isNotEmpty && (tasks?.handles(text) ?? false)) {
+    if (taken == OverWords.speech && _hasMeaningfulWords(text) && (tasks?.handles(text) ?? false)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'task');
       await _takeTask(text);
       return;
@@ -909,12 +940,20 @@ class VoiceCallController extends ChangeNotifier {
     final ownerConfirmed = speakerResult.kind == SpeakerMatchKind.owner;
     final judgeIdleFar = !_over && tuning.idleFarFieldGuard && acoustics.isFarField && !ownerConfirmed;
     final judgeIdleUncertain = !_over && tuning.voiceprintGuard && speakerResult.kind == SpeakerMatchKind.uncertain;
+    final smartRouteCandidate = !_over &&
+        tuning.fastSlowGate &&
+        isLikelySmartRouteCandidate(
+          text,
+          hasActiveTask: _hasActiveTask,
+          dynamicHotwords: dynamicHotwordsProvider?.call() ?? const [],
+        );
     String? judgeAction;
     int? judgeLatencyMs;
+    final originalText = text.trim();
     if (judge != null &&
         taken == OverWords.speech &&
-        text.trim().isNotEmpty &&
-        (judgeOver || judgeIdleFar || judgeIdleUncertain)) {
+        _hasMeaningfulWords(text) &&
+        (judgeOver || judgeIdleFar || judgeIdleUncertain || smartRouteCandidate)) {
       VoiceJudgeResult verdict;
       try {
         verdict = await judge(
@@ -930,15 +969,25 @@ class VoiceCallController extends ChangeNotifier {
             hasActiveTask: _hasActiveTask,
             taskStatus: taskStatus,
             speakerHint: speakerResult.judgeHint,
+            routeCandidate: smartRouteCandidate,
+            hotwordHint: hotwordHintProvider?.call(),
           ),
         );
       } catch (_) {
         verdict = const VoiceJudgeResult(action: VoiceJudgeAction.talk, source: 'fail_open');
       }
       if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
-      judgeAction = verdict.action.name;
+      var effectiveAction = verdict.action;
+      if (effectiveAction == VoiceJudgeAction.ignore &&
+          smartRouteCandidate &&
+          !judgeOver &&
+          !judgeIdleFar &&
+          !judgeIdleUncertain) {
+        effectiveAction = VoiceJudgeAction.talk;
+      }
+      judgeAction = effectiveAction.name;
       judgeLatencyMs = verdict.latencyMs;
-      switch (verdict.action) {
+      switch (effectiveAction) {
         case VoiceJudgeAction.ignore:
           _emitSample(
             wav,
@@ -1007,10 +1056,65 @@ class VoiceCallController extends ChangeNotifier {
               judgeLatencyMs: judgeLatencyMs,
               speakerMatch: speakerResult,
             );
-            await _takeTask('别查了');
+            final smart = tasks is SmartCallTaskRunner ? tasks as SmartCallTaskRunner : null;
+            if (smart != null) {
+              await _takeSmartTask(text, smart.takeCancel);
+            } else {
+              await _takeTask('别查了');
+            }
             return;
           }
+        case VoiceJudgeAction.taskProgress:
+          if (_hasActiveTask && tasks != null) {
+            _emitSample(
+              wav,
+              duration,
+              speechDuration,
+              liveCaption,
+              text,
+              'slow_task_progress',
+              acoustics: acoustics,
+              judgeAction: judgeAction,
+              judgeLatencyMs: judgeLatencyMs,
+              speakerMatch: speakerResult,
+            );
+            final smart = tasks is SmartCallTaskRunner ? tasks as SmartCallTaskRunner : null;
+            if (smart != null) {
+              await _takeSmartTask(text, smart.takeProgress);
+            } else {
+              await _takeTask('查到哪了');
+            }
+            return;
+          }
+        case VoiceJudgeAction.browserTask:
+          final cleanAsk = (verdict.correctedText != null && _hasMeaningfulWords(verdict.correctedText!))
+              ? verdict.correctedText!.trim()
+              : text.trim();
+          final smart = tasks is SmartCallTaskRunner ? tasks as SmartCallTaskRunner : null;
+          if (smart != null && smart.smartEligible && !isRefusedBrowserTaskText(cleanAsk)) {
+            _emitSample(
+              wav,
+              duration,
+              speechDuration,
+              liveCaption,
+              cleanAsk,
+              'slow_browser_task',
+              acoustics: acoustics,
+              judgeAction: judgeAction,
+              judgeLatencyMs: judgeLatencyMs,
+              speakerMatch: speakerResult,
+            );
+            await _takeSmartTask(
+              cleanAsk,
+              () => smart.takeBrowserTask(BrowserTaskRequest(ask: cleanAsk, app: verdict.browserApp)),
+            );
+            return;
+          }
+          text = cleanAsk;
         case VoiceJudgeAction.talk:
+          if (verdict.correctedText != null && _hasMeaningfulWords(verdict.correctedText!)) {
+            text = verdict.correctedText!.trim();
+          }
           break;
       }
     }
@@ -1022,7 +1126,7 @@ class VoiceCallController extends ChangeNotifier {
         _cutIn();
       }
     }
-    if (taken != OverWords.speech || text.trim().isEmpty) {
+    if (taken != OverWords.speech || !_hasMeaningfulWords(text)) {
       _emitSample(
         wav,
         duration,
@@ -1051,6 +1155,15 @@ class VoiceCallController extends ChangeNotifier {
       judgeLatencyMs: judgeLatencyMs,
     );
     _heard = text.trim();
+    if (_learningRecords.length < 60) {
+      _learningRecords.add(
+        CallLearningRecord(
+          rawText: originalText,
+          correctedText: _heard != originalText ? _heard : null,
+          action: judgeAction ?? 'chat',
+        ),
+      );
+    }
     _turns.add(CallTurn(_heard));
     _chatTurn = _turns.length - 1;
     // A hold belongs to the reply it stopped; this one is a new turn.
@@ -1116,6 +1229,12 @@ class VoiceCallController extends ChangeNotifier {
   Future<void> _takeTask(String text) async {
     final task = tasks;
     if (task == null) return;
+    await _takeSmartTask(text, () => task.take(text));
+  }
+
+  Future<void> _takeSmartTask(String displayText, Future<String?> Function() action) async {
+    final task = tasks;
+    if (task == null) return;
     // Whatever she was reading belongs to the conversation: the reading stops
     // here and its turn is left running there (the task is not that turn). None
     // of what it still writes is read over the task's answer.
@@ -1125,7 +1244,7 @@ class VoiceCallController extends ChangeNotifier {
     _chatTurn = -1;
     _stopVoice();
     _voiced = false;
-    _turns.add(CallTurn(text.trim()));
+    _turns.add(CallTurn(displayText.trim()));
     _held = false;
     _heldAt = null;
     _heldMs = null;
@@ -1143,7 +1262,7 @@ class VoiceCallController extends ChangeNotifier {
     _cueTimer?.cancel();
     String? answer;
     try {
-      answer = await task.take(text);
+      answer = await action();
     } catch (_) {
       answer = null;
     }
@@ -1722,6 +1841,10 @@ class VoiceCallController extends ChangeNotifier {
 
   void _end(CallEnd why) {
     if (_phase == CallPhase.ended) return;
+    if (_learningRecords.length >= 2) {
+      onCallEndedLearn?.call(List.unmodifiable(_learningRecords));
+    }
+    _learningRecords.clear();
     if (audio.requiresSpeakerAck) _speakerRequest++;
     unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
     _ended = why;

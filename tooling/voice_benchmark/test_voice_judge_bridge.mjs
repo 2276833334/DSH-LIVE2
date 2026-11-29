@@ -101,3 +101,22 @@ test('judgeVoiceTurn handles HTTP 500 and timeout', async () => {
   })
   assert.deepEqual(await bridgeTimeout.judgeVoiceTurn({ system: 'sys', user: 'usr' }), { ok: false, reason: 'timeout' })
 })
+
+test('judgeVoiceTurn respects custom maxTokens and preserves JSON response up to 320 chars', async () => {
+  let capturedBody
+  const longJson = JSON.stringify({
+    action: 'TALK',
+    text: '无障碍已经给你打开了，你去QQ音乐的温柔翻唱歌单里面自己选一首你觉得OK的歌播放吧谢谢',
+  })
+  const bridge = new AuthBridge({
+    get: (name) => name === 'credentials' ? { resolve: async () => ({ value: 'sk-host-key' }) } : undefined,
+    fetch: async (_url, init) => {
+      capturedBody = JSON.parse(init.body)
+      return new Response(JSON.stringify({ content: [{ type: 'text', text: longJson }] }), { status: 200 })
+    },
+  })
+
+  const res = await bridge.judgeVoiceTurn({ system: 'sys', user: 'usr', maxTokens: 320 })
+  assert.equal(capturedBody.max_tokens, 320)
+  assert.deepEqual(res, { ok: true, text: longJson, route: 'api-key' })
+})

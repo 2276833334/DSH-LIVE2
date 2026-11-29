@@ -28,6 +28,7 @@ import '../../../companion/companion_voice_source.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/android_features.dart' show operatingSystemProvider;
 import '../../../state/app_notes.dart';
+import '../../../state/hotword_db_state.dart';
 import '../../../state/notify_state.dart';
 import '../../../state/streaming_asr_model_state.dart';
 import '../../../state/streaming_asr_state.dart';
@@ -93,6 +94,11 @@ class VoiceCallSession {
       onAcousticSample: _saveAcousticSample,
       turnJudge: _container.read(voiceTurnJudgeProvider),
       speakerVerifier: _container.read(voiceSpeakerVerifierProvider),
+      hotwordHintProvider: () => _container.read(hotwordDbProvider).database.slowGuardHint(),
+      dynamicHotwordsProvider: () => _container.read(hotwordDbProvider).database.slowGuardTriggerTerms(),
+      onCallEndedLearn: (records) {
+        if (!_disposed) unawaited(_container.read(hotwordDbProvider.notifier).learnFromRecords(records));
+      },
     )..addListener(_changed);
     // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
     // The container, not a page: a page may be gone while these answer.
@@ -232,7 +238,10 @@ class VoiceCallSession {
     // Hung up while they were loading: nothing of this call starts.
     if (_disposed) return;
     _acousticCapture = saved.acousticCapture;
-    if (_isAndroid) unawaited(_container.read(voiceprintProvider.notifier).refresh());
+    if (_isAndroid) {
+      unawaited(_container.read(voiceprintProvider.notifier).refresh());
+      unawaited(_container.read(hotwordDbProvider.notifier).refresh());
+    }
     _call.tuning = VoiceTuning(
       enabled: _isAndroid && saved.phase3Realtime,
       fastSlowGate: _isAndroid,
@@ -298,7 +307,15 @@ class VoiceCallSession {
     }
     final models = await _container.read(streamingAsrModelStoreProvider.future);
     final model = await models.installed();
-    return model == null ? null : (model: model, trial: models.trial);
+    if (model == null) return null;
+    final hotwordsPath = await _container.read(hotwordDbProvider.notifier).syncStreamingHotwordsFile(
+          File(model.tokens).parent.path,
+          model.tokens,
+        );
+    return (
+      model: hotwordsPath == null ? model : model.copyWith(hotwordsFile: hotwordsPath),
+      trial: models.trial,
+    );
   }
 
   /// [_voice] from the settings: DeepSeek's with nobody to pay for it here

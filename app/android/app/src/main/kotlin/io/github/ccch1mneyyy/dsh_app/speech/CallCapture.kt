@@ -199,8 +199,10 @@ class CallCapture(
                             val ms = (utteranceFrames * SpeechGate.FRAME_MS).toInt()
                             val speechMs = (ms - utterancePrerollMs - quietMs).coerceAtLeast(0L).toInt()
                             val wav = wav(current.toByteArray())
-                            post(mine) { listener.onUtterance(wav, ms, speechMs) }
-                            if (!muted) StreamingPcm.notifyReset("call", "resumed")
+                            post(mine) {
+                                listener.onUtterance(wav, ms, speechMs)
+                                if (!muted) StreamingPcm.notifyReset("call", "resumed")
+                            }
                         }
                     }
                 }

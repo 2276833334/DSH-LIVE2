@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'package:dsh_app/speech/call/browser_call_task.dart';
 import 'package:dsh_app/speech/call/turn_words.dart';
 import 'package:dsh_app/speech/call/voice_acoustics.dart';
 import 'package:dsh_app/speech/call/voice_call.dart';
@@ -12,6 +13,7 @@ import 'package:dsh_app/speech/call/voice_tuning.dart';
 import 'package:dsh_app/speech/call/voice_turn_judge.dart';
 import 'package:dsh_app/speech/speech_audio.dart';
 import 'package:dsh_app/speech/speech_out.dart';
+import 'package:dsh_app/voice/voice_hotword_learner.dart';
 
 import 'speech_fakes.dart';
 
@@ -230,7 +232,7 @@ void main() {
       final call = makeController();
       await call.start();
 
-      cloud.text = '查一下天气';
+      cloud.text = '讲个故事';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
       await _pump();
@@ -335,5 +337,249 @@ void main() {
       expect(conversation.sent, ['帮我查一下']);
       call.hangUp();
     });
+
+    test('isolated punctuation is never sent to chat or slow judge', () async {
+      final call = makeController();
+      await call.start();
+
+      cloud.text = '.';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      expect(judged, isEmpty);
+      expect(conversation.sent, isEmpty);
+      expect(call.phase, CallPhase.listening);
+
+      cloud.text = '。';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      expect(judged, isEmpty);
+      expect(conversation.sent, isEmpty);
+      call.hangUp();
+    });
+
+    test('dual-ear rescue uses last non-empty liveCaption when cloud returns empty or punctuation', () async {
+      final call = makeController();
+      await call.start();
+
+      cloud.text = '.';
+      audio.emit(const SpeechStart(over: false));
+      call.live('哈喽哈喽');
+      call.live(''); // simulates premature reset before Utterance arrives
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      expect(conversation.sent, ['哈喽哈喽']);
+      call.hangUp();
+    });
+
+    test('buildVoiceJudgePrompt does not misreport near-field idle as far-field', () {
+      final prompt = buildVoiceJudgePrompt(
+        const VoiceJudgeContext(
+          utterance: '哈喽哈喽',
+          speaking: false,
+          currentReading: '',
+          recentTurns: [],
+          proximity: VoiceProximity.near,
+          rmsDbfs: -12.0,
+          hasActiveTask: false,
+        ),
+      );
+      expect(prompt.user, contains('近中场人声'));
+      expect(prompt.user, isNot(contains('远场弱声')));
+    });
+
+    test('parseVoiceJudgeResponse parses compact JSON and plain-label fallback', () {
+      final browser = parseVoiceJudgeResponse(
+        '{"action":"BROWSER_TASK","text":"用夸克查一下故宫门票多少钱","app":"跨克"}',
+        hasActiveTask: false,
+        source: 'test',
+        latencyMs: 10,
+      );
+      expect(browser.action, VoiceJudgeAction.browserTask);
+      expect(browser.correctedText, '用夸克查一下故宫门票多少钱');
+      expect(browser.browserApp, '夸克');
+
+      final talk = parseVoiceJudgeResponse(
+        '{"action":"TALK","text":"无障碍已经打开了，放一首温柔翻唱"}',
+        hasActiveTask: false,
+        source: 'test',
+        latencyMs: 10,
+      );
+      expect(talk.action, VoiceJudgeAction.talk);
+      expect(talk.correctedText, '无障碍已经打开了，放一首温柔翻唱');
+
+      final progress = parseVoiceJudgeResponse('TASK_PROGRESS', hasActiveTask: true, source: 'test', latencyMs: 5);
+      expect(progress.action, VoiceJudgeAction.taskProgress);
+    });
   });
+
+  group('VoiceCallController A1 smart routing', () {
+    test('smart router triggers browser task, blocks refused tasks, and applies homophone correction', () async {
+      final audio = FakeAudio();
+      final conversation = _SmartFakeConversation();
+      final cloud = FakeCloud();
+      final outs = <FakeOut>[];
+      late VoiceJudgeResult nextResult;
+
+      final call = VoiceCallController(
+        audio: audio,
+        conversation: conversation,
+        recognizer: () async => cloud,
+        voice: () {
+          final out = FakeOut();
+          outs.add(out);
+          return out;
+        },
+        choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
+        tuning: const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+        turnJudge: (_) async => nextResult,
+      );
+      await call.start();
+
+      // 1. Natural browser task routed via smart judge.
+      nextResult = const VoiceJudgeResult(
+        action: VoiceJudgeAction.browserTask,
+        source: 'test',
+        correctedText: '用夸克查一下海底捞几点关门',
+        browserApp: '夸克',
+      );
+      cloud.text = '用挂科查一下海底捞几点关门';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      expect(conversation.smartTasks.browserRequests.single.ask, '用夸克查一下海底捞几点关门');
+      expect(conversation.smartTasks.browserRequests.single.app, '夸克');
+      expect(conversation.sent, isEmpty);
+      outs.last.emit(const SpeechOutStarted());
+      outs.last.emit(const SpeechOutDone());
+      await _pump();
+
+      // 2. Refused security text is blocked from browser task even if judge says BROWSER_TASK.
+      nextResult = const VoiceJudgeResult(
+        action: VoiceJudgeAction.browserTask,
+        source: 'test',
+        correctedText: '帮我打开微信登录并转账',
+      );
+      cloud.text = '帮我打开微信登录并转账';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      expect(conversation.smartTasks.browserRequests.length, 1);
+      expect(conversation.sent, ['帮我打开微信登录并转账']);
+
+      // 3. Near-field smartRouteCandidate is never dropped by accidental IGNORE.
+      nextResult = const VoiceJudgeResult(
+        action: VoiceJudgeAction.ignore,
+        source: 'test',
+        correctedText: '无障碍已经打开了，去QQ音乐放歌',
+      );
+      cloud.text = '吴当然已经打开了，去QQ音乐放歌';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      expect(conversation.sent.last, '无障碍已经打开了，去QQ音乐放歌');
+      call.hangUp();
+    });
+
+    test('dynamic hotwords trigger smart route, pass hotwordHint, and emit learning records on hangUp', () async {
+      expect(
+        isLikelySmartRouteCandidate('去学习通看看', hasActiveTask: false, dynamicHotwords: const ['学习通']),
+        isTrue,
+      );
+
+      final audio = FakeAudio();
+      final conversation = _SmartFakeConversation();
+      final cloud = FakeCloud();
+      final judgedContexts = <VoiceJudgeContext>[];
+      List<CallLearningRecord>? learned;
+
+      final call = VoiceCallController(
+        audio: audio,
+        conversation: conversation,
+        recognizer: () async => cloud,
+        voice: () => FakeOut(),
+        choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
+        tuning: const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+        hotwordHintProvider: () => '已装App：学习通\n机主专词：无极电竞',
+        dynamicHotwordsProvider: () => const ['学习通', '无极电竞'],
+        onCallEndedLearn: (records) => learned = records,
+        turnJudge: (ctx) async {
+          judgedContexts.add(ctx);
+          return const VoiceJudgeResult(
+            action: VoiceJudgeAction.talk,
+            source: 'test',
+            correctedText: '帮我导航到无极电竞',
+          );
+        },
+      );
+      await call.start();
+
+      cloud.text = '帮我导航到5G电竞';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      cloud.text = '去学习通看看';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      expect(judgedContexts.length, 2);
+      expect(judgedContexts.first.hotwordHint, contains('无极电竞'));
+      expect(conversation.sent.first, '帮我导航到无极电竞');
+
+      call.hangUp();
+      expect(learned, isNotNull);
+      expect(learned!.length, 2);
+      expect(learned!.first.rawText, '帮我导航到5G电竞');
+      expect(learned!.first.correctedText, '帮我导航到无极电竞');
+    });
+  });
+}
+
+class _SmartFakeTaskRunner implements CallTaskRunner, SmartCallTaskRunner {
+  final browserRequests = <BrowserTaskRequest>[];
+
+  @override
+  Stream<String> get announcements => const Stream.empty();
+
+  @override
+  bool get cancelling => false;
+
+  @override
+  String? get status => null;
+
+  @override
+  bool handles(String text) => false;
+
+  @override
+  Future<String?> take(String text) async => null;
+
+  @override
+  void dispose() {}
+
+  @override
+  bool get smartEligible => true;
+
+  @override
+  Future<String?> takeBrowserTask(BrowserTaskRequest request) async {
+    if (isRefusedBrowserTaskText(request.ask)) return null;
+    browserRequests.add(request);
+    return request.opening;
+  }
+
+  @override
+  Future<String?> takeProgress() async => '正在查看页面';
+
+  @override
+  Future<String?> takeCancel() async => '正在取消';
+}
+
+class _SmartFakeConversation extends FakeConversation implements CallTaskSource {
+  final smartTasks = _SmartFakeTaskRunner();
+
+  @override
+  CallTaskRunner? get tasks => smartTasks;
 }

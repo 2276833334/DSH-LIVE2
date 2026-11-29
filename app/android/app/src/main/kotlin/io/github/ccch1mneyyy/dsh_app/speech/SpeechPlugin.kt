@@ -2,6 +2,7 @@ package io.github.ccch1mneyyy.dsh_app.speech
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -174,6 +175,7 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
                 if (capture != null) route()
                 result.success(speaker)
             }
+            "installedAppLabels" -> result.success(installedAppLabels())
             else -> result.notImplemented()
         }
     }
@@ -458,6 +460,20 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
         for ((k, v) in fields) args[k] = v
         main.post { runCatching { methods.invokeMethod("event", args) } }
     }
+
+    private fun installedAppLabels(): List<String> = runCatching {
+        val pm = context.packageManager
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val seen = LinkedHashSet<String>()
+        val asciiPkg = Regex("^[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+){2,}$")
+        for (ri in pm.queryIntentActivities(launcher, 0)) {
+            val label = ri.loadLabel(pm).toString().trim()
+            if (label.length < 2 || label.length > 16) continue
+            if (asciiPkg.matches(label)) continue
+            seen.add(label)
+        }
+        seen.sorted()
+    }.getOrDefault(emptyList())
 
     companion object {
         private const val CHANNEL = "dsh/speech"

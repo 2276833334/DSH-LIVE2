@@ -497,13 +497,17 @@ export class AuthBridge {
     }
     const system = payload.system.trim()
     const user = payload.user.trim()
-    if (!system || !user || system.length > 4000 || user.length > 4000) {
+    if (!system || !user || system.length > 4000 || user.length > 8000) {
       return { ok: false, reason: 'invalid_payload' }
     }
     const rawTimeout = typeof payload.timeoutMs === 'number' && Number.isFinite(payload.timeoutMs)
       ? Math.trunc(payload.timeoutMs)
       : 2200
     const timeoutMs = Math.max(500, Math.min(5000, rawTimeout))
+    const rawMaxTokens = typeof payload.maxTokens === 'number' && Number.isFinite(payload.maxTokens)
+      ? Math.trunc(payload.maxTokens)
+      : 96
+    const maxTokens = Math.max(24, Math.min(400, rawMaxTokens))
 
     const validSecret = (value) => typeof value === 'string' && value.trim().length > 0 && !/[\x00-\x20\x7f-\uffff]/.test(value)
 
@@ -572,7 +576,7 @@ export class AuthBridge {
         signal: AbortSignal.timeout(timeoutMs),
         body: JSON.stringify({
           model: 'deepseek-flash',
-          max_tokens: 24,
+          max_tokens: maxTokens,
           temperature: 0,
           thinking: { type: 'disabled' },
           system,
@@ -613,7 +617,7 @@ export class AuthBridge {
         .map((b) => b.text)
         .join(' ')
         .trim()
-        .slice(0, 128)
+        .slice(0, 1200)
       if (!text || text.includes(secret)) return { ok: false, reason: 'invalid_response' }
       return { ok: true, text, route }
     } catch (error) {

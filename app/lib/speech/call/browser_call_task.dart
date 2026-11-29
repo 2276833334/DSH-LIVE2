@@ -170,6 +170,14 @@ abstract interface class CallTaskTuning {
   set tuning(VoiceTuning value);
 }
 
+/// Smart-channel task runner seam for LLM-routed browser tasks, progress, and cancel.
+abstract interface class SmartCallTaskRunner {
+  bool get smartEligible;
+  Future<String?> takeBrowserTask(BrowserTaskRequest request);
+  Future<String?> takeProgress();
+  Future<String?> takeCancel();
+}
+
 /// The spoken halves of a sentence about a public page (查、搜索、看一下) and the
 /// browser to do it in.
 const _browsers = <String, String>{
@@ -236,6 +244,46 @@ final class BrowserTaskRequest {
     '不要登录、不要提交表单、不要下载、不要用 shell，也不要绕过任何权限。',
     '要打开应用或操作页面时，照常等我在手机上确认。',
   ].join('\n');
+}
+
+/// Returns true when [text] contains any refused security/form/payment/shell
+/// or explicit browser negation keyword.
+bool isRefusedBrowserTaskText(String text) {
+  final plain = _plain(text);
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+  for (final neg in _negations) {
+    if (tight.contains(neg)) return true;
+  }
+  for (final word in _refused) {
+    if (tight.contains(word) || plain.contains(word)) return true;
+  }
+  return false;
+}
+
+final _smartTaskHint = RegExp(
+  r'查一下|帮我查|搜一下|帮我搜|查下|搜下|看看|找一下|打开|浏览器|夸克|跨克|夸客|挂科|快克|营业|开门|关门|门票|金价|价格|多少钱|几点|官网|天气|攻略|地址|导航|播放|放歌|放一首|别谅|别读|别练|继续练|停停|先停',
+);
+final _activeTaskHint = RegExp(r'[查搜哪进结做停取消算别不关]');
+
+/// Zero-latency local pre-filter deciding whether an idle utterance should go
+/// through the DeepSeek smart router + homophone corrector.
+bool isLikelySmartRouteCandidate(
+  String text, {
+  required bool hasActiveTask,
+  Iterable<String> dynamicHotwords = const [],
+}) {
+  final plain = _plain(text);
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+  if (hasActiveTask && _activeTaskHint.hasMatch(tight)) return true;
+  if (isRefusedBrowserTaskText(text)) return false;
+  if (_smartTaskHint.hasMatch(tight)) return true;
+  for (final term in dynamicHotwords) {
+    final t = term.trim().toLowerCase().replaceAll(' ', '');
+    if (t.length >= 2 && tight.contains(t)) return true;
+  }
+  return false;
 }
 
 /// [text] as a public-page browser task, or null when it is something else.
@@ -825,7 +873,8 @@ class BrowserTaskTracker {
 
 /// The call's own side of one phone task: a session per task, one request in
 /// it, 手机操控's stop by number, and answers taken from the real state.
-class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTaskStateSource, CallTaskTuning {
+class BrowserCallTaskRunner
+    implements CallTaskRunner, CallTaskProgress, CallTaskStateSource, CallTaskTuning, SmartCallTaskRunner {
   BrowserCallTaskRunner(this._container, {this.cancelWait = const Duration(seconds: 15)}) {
     _tracker.say = _announce;
     _tracker.sayProgress = _announceProgress;
@@ -915,6 +964,39 @@ class BrowserCallTaskRunner implements CallTaskRunner, CallTaskProgress, CallTas
     if (browserTaskRequest(text) != null) return true;
     if (asksTaskProgress(text, tuning: _tuning) || cancelsTask(text, tuning: _tuning)) return _tracker.busy;
     return false;
+  }
+
+  @override
+  bool get smartEligible => eligible;
+
+  @override
+  Future<String?> takeBrowserTask(BrowserTaskRequest request) async {
+    if (!eligible || isRefusedBrowserTaskText(request.ask)) return null;
+    if (_tracker.busy) return '手上这个手机任务还没结束，说「别做了」可以先停掉它。';
+    _attempt++;
+    _stoppedTask = null;
+    _tracker.beginSubmitting();
+    unawaited(_submit(request));
+    return request.opening;
+  }
+
+  @override
+  Future<String?> takeProgress() async {
+    if (!eligible || !_tracker.busy) return null;
+    return _tracker.progress;
+  }
+
+  @override
+  Future<String?> takeCancel() async {
+    if (!eligible || !_tracker.busy) return null;
+    if (_tracker.cancelling) return '正在取消。';
+    final cancel = _tracker.beginCancel();
+    _cancelTimer?.cancel();
+    _cancelTimer = Timer(cancelWait, () {
+      if (!_disposed) _tracker.onCancelTimeout(cancel: cancel);
+    });
+    unawaited(_stop());
+    return '正在取消。';
   }
 
   @override

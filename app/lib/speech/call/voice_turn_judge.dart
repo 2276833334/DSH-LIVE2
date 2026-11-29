@@ -11,7 +11,7 @@ import '../deepseek_speech.dart';
 import 'voice_acoustics.dart';
 
 /// Slow-channel decision returned by DeepSeek for a transcribed utterance.
-enum VoiceJudgeAction { ignore, talk, hush, stop, cancelTask }
+enum VoiceJudgeAction { ignore, talk, hush, stop, cancelTask, taskProgress, browserTask }
 
 @immutable
 class VoiceJudgeTurn {
@@ -33,6 +33,8 @@ class VoiceJudgeContext {
     required this.hasActiveTask,
     this.taskStatus,
     this.speakerHint,
+    this.routeCandidate = false,
+    this.hotwordHint,
   });
 
   final String utterance;
@@ -44,6 +46,8 @@ class VoiceJudgeContext {
   final bool hasActiveTask;
   final String? taskStatus;
   final String? speakerHint;
+  final bool routeCandidate;
+  final String? hotwordHint;
 }
 
 @immutable
@@ -53,22 +57,30 @@ class VoiceJudgeResult {
     required this.source,
     this.raw = '',
     this.latencyMs = 0,
+    this.correctedText,
+    this.browserApp,
   });
 
   final VoiceJudgeAction action;
   final String source;
   final String raw;
   final int latencyMs;
+  final String? correctedText;
+  final String? browserApp;
 }
 
 typedef VoiceTurnJudge = Future<VoiceJudgeResult> Function(VoiceJudgeContext context);
 
-const _judgeSystemPrompt = '''你是语音通话的意图裁判。你只输出一个英文标签，不要解释、不要标点、不要其他任何字：
-- IGNORE：旁人闲聊、对别人说话、自言自语、电视背景音、无意义附和（如“帮我递一下纸巾”“晚上吃啥”“嗯嗯”）。
-- TALK：明确冲着语音助手来的插话、纠正、提问或新指令（如“不对，我说的不是这个”“帮我查一下…”）。
-- HUSH：让语音助手别念了、安静（含同音误识别，如“别晾了”“先消停会儿”）。
-- STOP：让语音助手停下、等等、打住。
-- CANCEL_TASK：仅当存在运行中的后台手机任务时，表达“算了不查了/别找了/停掉这个任务”。''';
+const _judgeSystemPrompt = '''你是语音通话的意图裁判与文字纠错员。只输出一行紧凑 JSON，不要解释、不要 markdown 代码块：
+{"action":"<标签>","text":"<纠错后的原话>","app":"<可选浏览器名>"}
+标签说明：
+- TALK：面向助手的正常聊天、打招呼与唤醒（如“哈喽”“hello”“你好”“在吗”“听得到吗”“喂”）、追问纠正，以及非浏览器类的手机App操控指令（如QQ音乐放歌、百度/高德地图导航、微信、淘宝、日历等）。如果语音转写有明显同音错别字（如“吴当然→无障碍”“温柔文章→温柔翻唱”“5G电竞/无G电竞→无极电竞”），请在 text 中结合上下文顺手修正；无明显错字则保留原话。
+- BROWSER_TASK：仅当用户想用浏览器查公开网页信息（营业时间/门票/价格/金价/官网/天气/百科/攻略等，即使把“夸克”误转成“跨克/挂科/快克”或未提浏览器名），且不涉及登录、密码、验证码、填表、付款、转账、下单、下载、安装、发消息、删除、shell/权限。提到浏览器名时填 app（如“夸克”“Chrome”），否则省略 app。
+- TASK_PROGRESS：仅当存在运行中的后台手机任务时，询问任务进度。
+- CANCEL_TASK：仅当存在运行中的后台手机任务时，要求“算了不查了/别找了/停掉这个任务”。
+- HUSH：让助手别念了、安静（含同音误识别，如“别谅了”“别读了”“别练了”）。
+- STOP：让助手停下、等等、打住（含连读如“停停停”“先停一下”）。
+- IGNORE：仅用于明显对旁人说的闲聊、电视背景音、无意义附和（如“帮我递一下纸巾”“晚上吃啥”“嗯嗯”）。凡是打招呼或包含明确操控/播放/导航/查询指令的话，即使有错别字也绝不能判为 IGNORE。''';
 
 String _clip(String text, int maxChars) {
   final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -77,12 +89,21 @@ String _clip(String text, int maxChars) {
 }
 
 ({String system, String user}) buildVoiceJudgePrompt(VoiceJudgeContext ctx) {
+  final stateLine = ctx.speaking
+      ? 'AI正在播报回复（用户插话）'
+      : ctx.proximity == VoiceProximity.far
+          ? 'AI待机聆听（远场弱声）'
+          : 'AI待机聆听（近中场人声）';
   final buf = StringBuffer()
-    ..writeln('当前状态：${ctx.speaking ? 'AI正在播报回复' : 'AI待机聆听（该段为远场弱声）'}')
+    ..writeln('当前状态：$stateLine')
     ..writeln('收音距离：${ctx.proximity.name}（${ctx.rmsDbfs.toStringAsFixed(1)} dBFS）')
     ..writeln('后台手机任务：${ctx.hasActiveTask ? (ctx.taskStatus?.trim().isNotEmpty == true ? ctx.taskStatus!.trim() : '运行中') : '无'}');
   if (ctx.speakerHint?.trim().isNotEmpty == true) {
     buf.writeln('声纹识别：${ctx.speakerHint!.trim()}');
+  }
+  if (ctx.hotwordHint?.trim().isNotEmpty == true) {
+    buf.writeln('机主热词与已装App参考（纠错与分流优先对照）：');
+    buf.writeln(ctx.hotwordHint!.trim());
   }
 
   if (ctx.currentReading.trim().isNotEmpty) {
@@ -105,11 +126,62 @@ VoiceJudgeAction parseVoiceJudgeAction(String raw, {required bool hasActiveTask}
   if (upper.contains('CANCEL_TASK')) {
     return hasActiveTask ? VoiceJudgeAction.cancelTask : VoiceJudgeAction.talk;
   }
+  if (upper.contains('TASK_PROGRESS')) {
+    return hasActiveTask ? VoiceJudgeAction.taskProgress : VoiceJudgeAction.talk;
+  }
+  if (upper.contains('BROWSER_TASK')) return VoiceJudgeAction.browserTask;
   if (upper.contains('IGNORE')) return VoiceJudgeAction.ignore;
   if (upper.contains('HUSH')) return VoiceJudgeAction.hush;
   if (upper.contains('STOP')) return VoiceJudgeAction.stop;
   if (upper.contains('TALK')) return VoiceJudgeAction.talk;
   return VoiceJudgeAction.talk;
+}
+
+String? _normalizeBrowserApp(String? rawApp) {
+  final trimmed = rawApp?.trim() ?? '';
+  if (trimmed.isEmpty || trimmed == '浏览器' || trimmed.toLowerCase() == 'browser') return null;
+  const quarkAliases = {'跨克', '夸客', '挂科', '快克'};
+  if (quarkAliases.contains(trimmed)) return '夸克';
+  return trimmed;
+}
+
+VoiceJudgeResult parseVoiceJudgeResponse(
+  String raw, {
+  required bool hasActiveTask,
+  required String source,
+  required int latencyMs,
+}) {
+  final trimmed = raw.trim();
+  final start = trimmed.indexOf('{');
+  final end = trimmed.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try {
+      final decoded = jsonDecode(trimmed.substring(start, end + 1));
+      if (decoded is Map) {
+        final actionRaw = decoded['action']?.toString() ?? '';
+        final action = parseVoiceJudgeAction(actionRaw, hasActiveTask: hasActiveTask);
+        final textRaw = decoded['text'] is String ? (decoded['text'] as String).trim() : null;
+        final corrected = (textRaw != null && textRaw.isNotEmpty && textRaw.length <= 240) ? textRaw : null;
+        final app = _normalizeBrowserApp(decoded['app'] is String ? decoded['app'] as String : null);
+        return VoiceJudgeResult(
+          action: action,
+          source: source,
+          raw: raw,
+          latencyMs: latencyMs,
+          correctedText: corrected,
+          browserApp: app,
+        );
+      }
+    } catch (_) {
+      // Fall back to plain label parsing.
+    }
+  }
+  return VoiceJudgeResult(
+    action: parseVoiceJudgeAction(raw, hasActiveTask: hasActiveTask),
+    source: source,
+    raw: raw,
+    latencyMs: latencyMs,
+  );
 }
 
 /// Calls `deepseek-flash` via the engine's `appAuth/judgeVoiceTurn` bridge first
@@ -131,14 +203,15 @@ Future<VoiceJudgeResult> judgeVoiceTurnWithClientOrKey({
           'system': prompt.system,
           'user': prompt.user,
           'timeoutMs': 2200,
+          'maxTokens': 120,
         },
       }).timeout(const Duration(milliseconds: 2600));
       if (res is Map && res['ok'] == true && res['text'] is String) {
         final raw = res['text'] as String;
-        return VoiceJudgeResult(
-          action: parseVoiceJudgeAction(raw, hasActiveTask: context.hasActiveTask),
+        return parseVoiceJudgeResponse(
+          raw,
+          hasActiveTask: context.hasActiveTask,
           source: 'bridge:${res['route'] ?? 'unknown'}',
-          raw: raw,
           latencyMs: sw.elapsedMilliseconds,
         );
       }
@@ -161,7 +234,7 @@ Future<VoiceJudgeResult> judgeVoiceTurnWithClientOrKey({
             },
             body: jsonEncode({
               'model': 'deepseek-flash',
-              'max_tokens': 24,
+              'max_tokens': 120,
               'temperature': 0,
               'thinking': {'type': 'disabled'},
               'system': prompt.system,
@@ -181,10 +254,10 @@ Future<VoiceJudgeResult> judgeVoiceTurnWithClientOrKey({
               .join(' ')
               .trim();
           if (text.isNotEmpty) {
-            return VoiceJudgeResult(
-              action: parseVoiceJudgeAction(text, hasActiveTask: context.hasActiveTask),
+            return parseVoiceJudgeResponse(
+              text,
+              hasActiveTask: context.hasActiveTask,
               source: 'direct',
-              raw: text,
               latencyMs: sw.elapsedMilliseconds,
             );
           }

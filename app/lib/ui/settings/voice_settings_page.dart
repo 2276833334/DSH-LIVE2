@@ -14,10 +14,12 @@ import '../../state/voice_model_state.dart';
 import '../../state/voice_settings.dart';
 import '../../state/voice_state.dart';
 import '../../state/voiceprint_state.dart';
+import '../../state/hotword_db_state.dart';
 import '../common/app_dialog.dart';
 import '../companion/companion_voice_page.dart';
 import '../providers/provider_widgets.dart';
 import '../speech/call/call_backdrop.dart';
+import '../speech/call/hotwords_page.dart';
 import '../speech/call/voiceprint_page.dart';
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
@@ -266,6 +268,16 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
                       : '未录入',
                 ),
                 onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const VoiceprintPage())),
+              ),
+            if (ref.watch(operatingSystemProvider) == 'android')
+              SettingsTile(
+                key: const ValueKey('voice-hotwords-tile'),
+                title: '活水热词库',
+                value: Text(
+                  '已收录 ${ref.watch(hotwordDbProvider).database.entries.length} 词'
+                  '${ref.watch(hotwordDbProvider).database.autoLearn ? ' · AI自学习' : ''}',
+                ),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const HotwordsPage())),
               ),
           ],
         ),

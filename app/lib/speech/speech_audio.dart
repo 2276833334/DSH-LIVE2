@@ -254,6 +254,16 @@ class SpeechAudio {
     return accepted;
   }
 
+  /// Installed launcher app display names on Android (empty on other platforms).
+  Future<List<String>> installedAppLabels() async {
+    final raw = await _invoke<List<Object?>>('installedAppLabels');
+    if (raw == null) return const [];
+    return [
+      for (final item in raw)
+        if (item is String && item.trim().isNotEmpty) item.trim(),
+    ];
+  }
+
   void dispose() {
     _channel.setMethodCallHandler(null);
     unawaited(_events.close());
