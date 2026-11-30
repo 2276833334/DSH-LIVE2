@@ -929,6 +929,15 @@ class VoiceCallController extends ChangeNotifier {
     final speakerResult = speakerFuture == null ? SpeakerMatchResult.skipped : await speakerFuture;
     if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
     final stranger = tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger;
+    // 风格 A（Batch 1 §5.2）：大耳朵一回来就上屏，不等 Flash。
+    //
+    // 为什么放在这里：识别结束到 Flash 返回之间还有一段空窗口，屏幕上一直空着
+    // 看起来就像卡死了。干净字幕先上，Flash 有 correctedText 时再原地覆盖。
+    // 声纹明确是旁人时不上：那句话不是说给屏幕看的。
+    if (!stranger && _hasMeaningfulWords(text)) {
+      _heard = text.trim();
+      notifyListeners();
+    }
     // 别念了 / 停止播报 while a reply is being read (or still on its way): only the
     // reading stops. Judged before [_cutIn], which would end the turn and send
     // the words on as a message — and kept even when the reading happened to
@@ -1148,6 +1157,9 @@ class VoiceCallController extends ChangeNotifier {
           final cleanAsk = (verdict.correctedText != null && _hasMeaningfulWords(verdict.correctedText!))
               ? verdict.correctedText!.trim()
               : text.trim();
+          // 任务要求也是人说的那句话：纠错后的版本立即上屏。
+          _heard = cleanAsk;
+          notifyListeners();
           final smart = tasks is SmartCallTaskRunner ? tasks as SmartCallTaskRunner : null;
           if (smart != null && smart.smartEligible && !isRefusedBrowserTaskText(cleanAsk)) {
             _emitSample(
@@ -1172,6 +1184,11 @@ class VoiceCallController extends ChangeNotifier {
         case VoiceJudgeAction.talk:
           if (verdict.correctedText != null && _hasMeaningfulWords(verdict.correctedText!)) {
             text = verdict.correctedText!.trim();
+          }
+          // Flash 的纠错就地覆盖已上屏的那句：不插入新行、不闪一下。
+          if (_hasMeaningfulWords(text)) {
+            _heard = text.trim();
+            notifyListeners();
           }
           break;
       }
@@ -1323,7 +1340,6 @@ class VoiceCallController extends ChangeNotifier {
     if (_chatTurn >= 0 && _chatTurn < _turns.length) {
       _turns[_chatTurn] = CallTurn(merged);
     }
-    unawaited(conversation.interrupt());
     _cueTimer?.cancel();
     _cued = false;
     _replyDone = false;
@@ -1343,7 +1359,17 @@ class VoiceCallController extends ChangeNotifier {
     return true;
   }
 
+  /// 先取消旧轮、再发新句，两步严格串行。
+  ///
+  /// 为什么要等：interrupt() 和 send() 并崩开发时，旧轮的收尾可能跨到新句上去，
+  /// 把刚发出的合并句当成旧轮的一部分消掉。
   Future<void> _resendMerged(String message) async {
+    try {
+      await conversation.interrupt();
+    } catch (_) {
+      // 取消失败不阻断重发：宁可带着旧轮重发，也不能不发。
+    }
+    if (_phase == CallPhase.ended) return;
     final sent = await conversation.send(message);
     if (_phase == CallPhase.ended) return;
     if (!sent) {
@@ -1383,6 +1409,11 @@ class VoiceCallController extends ChangeNotifier {
   Future<void> _takeSmartTask(String displayText, Future<String?> Function() action) async {
     final task = tasks;
     if (task == null) return;
+    // 风格 A：对手机说的那句就是屏幕上的那句（纠错后的版本）。
+    if (_hasMeaningfulWords(displayText)) {
+      _heard = displayText.trim();
+      notifyListeners();
+    }
     // Whatever she was reading belongs to the conversation: the reading stops
     // here and its turn is left running there (the task is not that turn). None
     // of what it still writes is read over the task's answer.
@@ -1392,7 +1423,7 @@ class VoiceCallController extends ChangeNotifier {
     _chatTurn = -1;
     _stopVoice();
     _voiced = false;
-    _turns.add(CallTurn(displayText.trim()));
+    _turns.add(CallTurn(_hasMeaningfulWords(displayText) ? displayText.trim() : _heard));
     _held = false;
     _heldAt = null;
     _heldMs = null;

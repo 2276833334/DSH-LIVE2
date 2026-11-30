@@ -280,7 +280,10 @@ class OwnerVoiceprintProfile {
   }
 
   /// 待机唤醒词，用这个轴心的阈值算法（Batch 2 §6.2）。
-  SpeakerMatchResult verifyWake(Float32List candidate) {
+  ///
+  /// [sensitivity] 显式传入时用它，否宝匹配录入时写下的档位。
+  SpeakerMatchResult verifyWake(Float32List candidate, {VoiceprintSensitivity? sensitivity}) {
+    final tier = sensitivity ?? this.sensitivity;
     if (candidate.length != dim || dim <= 0) return SpeakerMatchResult.skipped;
     final norm = l2Normalize(candidate);
     if (_isSilent(norm)) return SpeakerMatchResult.skipped;
@@ -288,12 +291,13 @@ class OwnerVoiceprintProfile {
     final centroidOfSource = wakeSamples.isNotEmpty ? wakeCentroid : chatCentroid;
     if (source.isEmpty) return SpeakerMatchResult.skipped;
     final effective = _scoreAgainst(norm, source, centroidOfSource);
-    final threshold = clampByBaseline(sensitivity.wakeThreshold, selfBaseline);
+    final threshold = clampByBaseline(tier.wakeThreshold, selfBaseline);
     return _classify(effective, owner: threshold, stranger: threshold - 0.08);
   }
 
   /// 播报中急停：阈值比唤醒时再放宽 0.06。
-  SpeakerMatchResult verifyBargeIn(Float32List candidate) {
+  SpeakerMatchResult verifyBargeIn(Float32List candidate, {VoiceprintSensitivity? sensitivity}) {
+    final tier = sensitivity ?? this.sensitivity;
     if (candidate.length != dim || dim <= 0) return SpeakerMatchResult.skipped;
     final norm = l2Normalize(candidate);
     if (_isSilent(norm)) return SpeakerMatchResult.skipped;
@@ -301,12 +305,13 @@ class OwnerVoiceprintProfile {
     final centroidOfSource = chatSamples.isNotEmpty ? chatCentroid : wakeCentroid;
     if (source.isEmpty) return SpeakerMatchResult.skipped;
     final effective = _scoreAgainst(norm, source, centroidOfSource);
-    final threshold = clampByBaseline(sensitivity.bargeInThreshold, selfBaseline);
+    final threshold = clampByBaseline(tier.bargeInThreshold, selfBaseline);
     return _classify(effective, owner: threshold, stranger: threshold - 0.08);
   }
 
   /// 唤醒后的日常对话：短话句分数天生更低，阈值也更低。
-  SpeakerMatchResult verifyChat(Float32List candidate) {
+  SpeakerMatchResult verifyChat(Float32List candidate, {VoiceprintSensitivity? sensitivity}) {
+    final tier = sensitivity ?? this.sensitivity;
     if (candidate.length != dim || dim <= 0) return SpeakerMatchResult.skipped;
     final norm = l2Normalize(candidate);
     if (_isSilent(norm)) return SpeakerMatchResult.skipped;
@@ -316,8 +321,8 @@ class OwnerVoiceprintProfile {
     final effective = _scoreAgainst(norm, source, centroidOfSource);
     return _classify(
       effective,
-      owner: clampByBaseline(sensitivity.chatOwnerThreshold, selfBaseline),
-      stranger: sensitivity.chatStrangerThreshold,
+      owner: clampByBaseline(tier.chatOwnerThreshold, selfBaseline),
+      stranger: tier.chatStrangerThreshold,
     );
   }
 

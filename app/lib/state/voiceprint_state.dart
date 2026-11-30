@@ -28,7 +28,11 @@ class VoiceprintState {
   final String? error;
 
   bool get modelReady => modelPhase == VoiceprintModelPhase.ready;
-  bool get enrolled => profile != null && profile!.samples.isNotEmpty;
+  /// 已录入：唤醒词样本或日常短话样本，有一组就算。
+  ///
+  /// 只录了唤醒词的人也是已录入——待机唤醒就靠那一组。
+  bool get enrolled =>
+      profile != null && (profile!.chatSamples.isNotEmpty || profile!.wakeSamples.isNotEmpty);
   bool get activeReady => modelReady && enrolled;
 
   VoiceprintState copyWith({
@@ -209,7 +213,11 @@ class VoiceprintController extends Notifier<VoiceprintState> {
 
   /// 待机唤醒词验真（Batch 2 §6.2）：最小时长放到 350 ms（minSamples 5600），
   /// 优先比 wakeSamples，没有就降级比日常样本。
-  Future<SpeakerMatchResult> verifyWakeWordWav(Uint8List wav, {Duration? speechDuration}) async {
+  Future<SpeakerMatchResult> verifyWakeWordWav(
+    Uint8List wav, {
+    Duration? speechDuration,
+    VoiceprintSensitivity? sensitivity,
+  }) async {
     final profile = state.profile;
     if (profile == null || (profile.chatSamples.isEmpty && profile.wakeSamples.isEmpty)) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'not_enrolled');
@@ -228,7 +236,7 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     try {
       final worker = ref.read(speakerEmbeddingWorkerProvider);
       final embedding = await worker.extract(path, samples).timeout(const Duration(milliseconds: 1500));
-      return profile.verifyWake(embedding);
+      return profile.verifyWake(embedding, sensitivity: sensitivity);
     } catch (_) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'extract_failed');
     }
@@ -237,9 +245,9 @@ class VoiceprintController extends Notifier<VoiceprintState> {
   /// 播报中急停的 50 ms 本地验真（Batch 2 §6.2，Batch 4 直接复用）。
   ///
   /// 入参是已经抖成 16 kHz、归一化好的 Float32 PCM：不再包 WAV、不再重复包装。
-  Future<SpeakerMatchResult> verifyBargeInPcm(Float32List pcm16k) async {
+  Future<SpeakerMatchResult> verifyBargeInPcm(Float32List pcm16k, {VoiceprintSensitivity? sensitivity}) async {
     final profile = state.profile;
-    if (profile == null || profile.samples.isEmpty) {
+    if (profile == null || (profile.chatSamples.isEmpty && profile.wakeSamples.isEmpty)) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'not_enrolled');
     }
     final path = _modelPath;
@@ -252,7 +260,7 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     try {
       final worker = ref.read(speakerEmbeddingWorkerProvider);
       final embedding = await worker.extract(path, pcm16k).timeout(const Duration(milliseconds: 1500));
-      return profile.verifyBargeIn(embedding);
+      return profile.verifyBargeIn(embedding, sensitivity: sensitivity);
     } catch (_) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'extract_failed');
     }
@@ -265,7 +273,7 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     VoiceprintSensitivity? sensitivity,
   }) async {
     final profile = state.profile;
-    if (profile == null || profile.samples.isEmpty) {
+    if (profile == null || (profile.chatSamples.isEmpty && profile.wakeSamples.isEmpty)) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'not_enrolled');
     }
     final path = _modelPath;
@@ -282,7 +290,8 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     try {
       final worker = ref.read(speakerEmbeddingWorkerProvider);
       final embedding = await worker.extract(path, samples).timeout(const Duration(milliseconds: 1500));
-      return profile.verifyChat(embedding);
+      // 通话刚改的档位立即生效：不能等下一通才算数。
+      return profile.verifyChat(embedding, sensitivity: sensitivity);
     } catch (_) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'extract_failed');
     }

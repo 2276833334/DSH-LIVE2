@@ -2243,6 +2243,78 @@ void main() {
     });
   });
 
+  // ── 第 1 轮审查修复：字幕同步与合流竞态 ──────────────────────────────
+
+  group('审查修复：_heard 与合流时序', () {
+    test('大耳朵先上屏；Flash 回来就在原地覆盖，不产生第二句', () async {
+      // Flash 被压着不回：这时屏幕上就该是大耳朵的原词。
+      final gate = Completer<void>();
+      final rig = _MergeRig(judge: true, judgeGate: gate.future);
+      await rig.call.start();
+      rig.cloud.text = '吴当然已经打开了';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      expect(rig.call.heard, '吴当然已经打开了', reason: '不等 Flash，先上屏');
+
+      // Flash 回来：原地覆盖，只有这一句。
+      gate.complete();
+      await pumpEventQueue();
+      expect(rig.call.heard, '无障碍已经打开了');
+      expect(rig.call.turns, hasLength(1));
+      expect(rig.call.turns.single.you, '无障碍已经打开了');
+      rig.call.hangUp();
+    });
+
+    test('对手机说的一句话：任务入口也同步更新 call.heard', () async {
+      final rig = _MergeRig(task: true);
+      await rig.call.start();
+      rig.cloud.text = '用夸克查一下明天天气';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      expect(rig.call.heard, '用夸克查一下明天天气', reason: '手机任务那句也要上屏');
+      expect(rig.call.turns.last.you, '用夸克查一下明天天气');
+      rig.call.hangUp();
+    });
+
+    test('HUSH 路径同样把这句话写进 call.heard', () async {
+      final rig = _MergeRig();
+      await rig.call.start();
+      rig.cloud.text = '讲个故事';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+      rig.conversation.reply('从前有座山。', done: false);
+      await pumpEventQueue();
+      rig.outs.last.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+
+      rig.cloud.text = '别念了';
+      rig.audio.emit(const SpeechStart(over: true));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+      expect(rig.call.heard, '别念了', reason: '停在播报的这一句也要看得见');
+      expect(rig.outs.last.stopped, isTrue);
+      rig.call.hangUp();
+    });
+
+    test('合流：先取消旧轮再重发，顺序不颠倒', () async {
+      final rig = _MergeRig(order: true);
+      await rig.call.start();
+      await rig.say('帮我查一下明天的安排');
+      expect(rig.call.phase, CallPhase.thinking);
+
+      await rig.say('顺便看看后天');
+      // 记录的是「interrupt 之后才 send」：第 2 次 send 之前 interrupts 已经是 1。
+      expect((rig.conversation as _OrderedConversation).order, ['send1', 'interrupt', 'send2']);
+      expect(rig.conversation.sent.last, endsWith('帮我查一下明天的安排，顺便看看后天'));
+      rig.call.hangUp();
+    });
+  });
+
   group('Batch 1 思考期补话合流', () {
     Future<_MergeRig> thinking() async {
       final rig = _MergeRig();
@@ -2349,7 +2421,13 @@ class _HangupRig {
 
 /// Batch 1 §5.4：拼句缓冲与思考期合流用的一台通话。
 class _MergeRig {
-  _MergeRig() {
+  _MergeRig({bool judge = false, bool order = false, bool task = false, Future<void>? judgeGate}) {
+    final conv = order
+        ? _OrderedConversation()
+        : task
+        ? _TaskFilterConversation()
+        : _ObservableConversation();
+    conversation = conv;
     call = VoiceCallController(
       audio: audio,
       conversation: conversation,
@@ -2362,12 +2440,34 @@ class _MergeRig {
       choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.quick),
       confirmAfter: const Duration(milliseconds: 60),
       cueAfter: const Duration(milliseconds: 40),
+      tuning: VoiceTuning(fastSlowGate: judge || task),
+      turnJudge: (judge || task) ? _judge(judge: judge, gate: judgeGate) : null,
     );
+  }
+
+  /// [judge] 为真时按「同音纠错」答 TALK，否则按「浏览器任务」答。
+  /// [gate] 非空则先把答案压住，用来验证大耳朵先上屏。
+  static VoiceTurnJudge _judge({required bool judge, Future<void>? gate}) {
+    const talk = VoiceJudgeResult(
+      action: VoiceJudgeAction.talk,
+      source: 'fake',
+      correctedText: '无障碍已经打开了',
+    );
+    const browser = VoiceJudgeResult(
+      action: VoiceJudgeAction.browserTask,
+      source: 'fake',
+      correctedText: '用夸克查一下明天天气',
+      browserApp: '夸克',
+    );
+    return (ctx) async {
+      if (gate != null) await gate;
+      return judge ? talk : browser;
+    };
   }
 
   final audio = FakeAudio();
   final cloud = FakeCloud();
-  final conversation = FakeConversation();
+  late final _ObservableConversation conversation;
   final outs = <FakeOut>[];
   late final VoiceCallController call;
 
@@ -2379,6 +2479,59 @@ class _MergeRig {
     audio.emit(Utterance(wav, const Duration(seconds: 1)));
     await pumpEventQueue();
   }
+}
+
+/// The bits every rig conversation here shares: what was sent, how often it was
+/// interrupted, and whether a reply was ever fed back.
+class _ObservableConversation extends FakeConversation {}
+
+/// Records the order of sends and interrupts, so the merge's "interrupt first,
+/// then send" can be checked.
+class _OrderedConversation extends _ObservableConversation {
+  final order = <String>[];
+  int _sends = 0;
+
+  @override
+  Future<bool> send(String text) async {
+    _sends++;
+    order.add('send$_sends');
+    return super.send(text);
+  }
+
+  @override
+  Future<void> interrupt() async {
+    order.add('interrupt');
+    return super.interrupt();
+  }
+}
+
+/// A conversation that also follows one phone task.
+class _TaskFilterConversation extends _ObservableConversation implements CallTaskSource, CallTaskRunner {
+  final asked = <String>[];
+
+  @override
+  CallTaskRunner get tasks => this;
+
+  @override
+  bool handles(String text) => text.contains('夸克');
+
+  @override
+  Future<String?> take(String text) async {
+    asked.add(text);
+    return '正在查';
+  }
+
+  @override
+  Stream<String> get announcements => const Stream<String>.empty();
+
+  @override
+  bool get cancelling => false;
+
+  @override
+  String? get status => null;
+
+  @override
+  void dispose() {}
 }
 
 class _Phone {
