@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../companion/companion_voice_source.dart';
 import '../secrets/secure_storage.dart';
 import '../state/android_features.dart';
+import '../voice/speaker_voiceprint.dart' show VoiceprintSensitivity;
 import 'speech_audio.dart';
 
 const speechVoiceKeys = VoiceSettingsKeys(
@@ -163,6 +164,7 @@ class CallSettings {
     this.pause = CallPause.normal,
     this.phase3Realtime = false,
     this.voiceprintGuard = true,
+    this.voiceprintSensitivity = VoiceprintSensitivity.balanced,
     this.acousticCapture = false,
   });
 
@@ -198,6 +200,10 @@ class CallSettings {
   /// On-device owner voiceprint verification to filter bystander speech.
   final bool voiceprintGuard;
 
+  /// 声纹灵敏度（Batch 2 §6.2）：宽松 / 适中 / 严格。默认适中。
+  /// 只影响本地比对的阈值，不改已录样本；换档对下一句立即生效。
+  final VoiceprintSensitivity voiceprintSensitivity;
+
   /// Opt-in debug hook: save captured WAV utterances and JSONL metadata locally.
   final bool acousticCapture;
 
@@ -212,6 +218,7 @@ class CallSettings {
     CallPause? pause,
     bool? phase3Realtime,
     bool? voiceprintGuard,
+    VoiceprintSensitivity? voiceprintSensitivity,
     bool? acousticCapture,
   }) => CallSettings(
     bargeIn: bargeIn ?? this.bargeIn,
@@ -224,6 +231,7 @@ class CallSettings {
     pause: pause ?? this.pause,
     phase3Realtime: phase3Realtime ?? this.phase3Realtime,
     voiceprintGuard: voiceprintGuard ?? this.voiceprintGuard,
+    voiceprintSensitivity: voiceprintSensitivity ?? this.voiceprintSensitivity,
     acousticCapture: acousticCapture ?? this.acousticCapture,
   );
 }
@@ -258,6 +266,9 @@ class CallSettingsController extends Notifier<CallSettings> {
         phase3Realtime: json['phase3Realtime'] == true,
         // An old file's idleFarFieldGuard is read and ignored: the switch is gone.
         voiceprintGuard: json['voiceprintGuard'] != false,
+        voiceprintSensitivity:
+            VoiceprintSensitivity.values.asNameMap()[json['voiceprintSensitivity']] ??
+            VoiceprintSensitivity.balanced,
         acousticCapture: json['acousticCapture'] == true,
       );
     } on Object {
@@ -301,6 +312,7 @@ class CallSettingsController extends Notifier<CallSettings> {
         'pause': next.pause.name,
         'phase3Realtime': next.phase3Realtime,
         'voiceprintGuard': next.voiceprintGuard,
+        'voiceprintSensitivity': next.voiceprintSensitivity.name,
         'acousticCapture': next.acousticCapture,
       }),
     );

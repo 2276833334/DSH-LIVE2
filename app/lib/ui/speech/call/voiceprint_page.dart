@@ -13,11 +13,20 @@ import '../../settings/settings_widgets.dart';
 import '../../shell/page_frame.dart';
 import 'voice_call_session.dart';
 
-const _enrollPrompts = [
+/// 日常对话短句（可选）：唤醒后用它们判断「这句话是机主说的」。
+const _chatPrompts = [
   '今天天气真不错，我想出去走走。',
   '帮我查一下明天下午的日程安排。',
-  '如果我说停或者别念了，你就先停下来。',
 ];
+
+/// 每个唤醒词录几遍：三遍，与旧版日常样本的数量一致。
+const _wakeRepeats = 3;
+
+/// 当前要录的唤醒词。
+///
+/// Batch 2 只有这一个：待机唤醒词列表要到 Batch 3 才进设置，那时这里换成
+/// `CallSettings.wakeWords`，页面结构不用动。
+const _wakeWords = ['搭档'];
 
 class VoiceprintPage extends ConsumerStatefulWidget {
   const VoiceprintPage({super.key});
@@ -27,8 +36,18 @@ class VoiceprintPage extends ConsumerStatefulWidget {
 }
 
 class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
-  final List<Float32List?> _samples = [null, null, null];
-  int? _recordingIndex;
+  /// 唤醒词样本：唤醒词列表 × [_wakeRepeats]。唤醒词很短，分数天生偏低，
+  /// 所以单独存一组、单独比。
+  final List<Float32List?> _wakeSamples = [
+    for (final _ in _wakeWords)
+      for (var r = 0; r < _wakeRepeats; r++) null,
+  ];
+
+  /// 日常短话样本，可有可无；有它，唤醒后能更高分地直通。
+  final List<Float32List?> _chatSamples = [for (final _ in _chatPrompts) null];
+
+  /// 正在录哪一格：`wake:2` / `chat:1`。
+  String? _recordingSlot;
   bool _verifyingSample = false;
   bool _busy = false;
   double _level = 0;
@@ -47,8 +66,15 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
     return session != null && session.call.phase.name != 'ended';
   }
 
-  Future<void> _startRecord({int? enrollIndex, bool verify = false}) async {
-    if (_busy || _recordingIndex != null || _verifyingSample) return;
+  bool get _hasAnySample =>
+      _wakeSamples.any((s) => s != null) || _chatSamples.any((s) => s != null);
+
+  /// 唤醒词的哪个下标（第几个词）与第几遍。
+  ({int word, int repeat}) _wakeSlot(int index) =>
+      (word: index ~/ _wakeRepeats, repeat: index % _wakeRepeats);
+
+  Future<void> _startRecord({String? slot, bool verify = false}) async {
+    if (_busy || _recordingSlot != null || _verifyingSample) return;
     if (_inActiveCall) {
       setState(() => _notice = '当前正在通话中，请先挂断通话后再录音录入声纹');
       return;
@@ -68,19 +94,22 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
       }
     });
     setState(() {
-      _recordingIndex = enrollIndex;
+      _recordingSlot = slot;
       _verifyingSample = verify;
       _level = 0;
       _notice = null;
       if (verify) _verifyResult = null;
     });
-    await bridge.startRecorder(maxSeconds: 8);
+    // 通话同通道（Batch 2 §6.1 / §6.4）：录入和「验证一下是不是我」都走通话那条
+    // 录音链路 —— 同一套音频模式、外放路由与回声消除。声纹分数是在这条链路上
+    // 产生的，就只能在这条链路上比。
+    await startCallChannelRecording(bridge, maxSeconds: 8);
   }
 
   Future<void> _stopRecord() async {
-    final index = _recordingIndex;
+    final slot = _recordingSlot;
     final verify = _verifyingSample;
-    if (index == null && !verify) return;
+    if (slot == null && !verify) return;
     setState(() => _busy = true);
     try {
       final wav = await ref.read(voiceBridgeProvider).stop();
@@ -93,7 +122,7 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
       }
       final controller = ref.read(voiceprintProvider.notifier);
       if (verify) {
-        final match = await controller.verifyWav(wav);
+        final match = await controller.verifyChatWav(wav);
         if (!mounted) return;
         final pct = match.score == null ? '' : '（匹配度 ${(match.score! * 100).round()}%）';
         setState(() {
@@ -106,35 +135,62 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
         });
         return;
       }
-      if (index != null) {
-        final embedding = await controller.extractSampleFromWav(wav);
-        if (!mounted) return;
-        if (embedding == null) {
-          setState(() => _notice = '这句话太短或声音太轻，请完整读完提示句子');
-          return;
-        }
-        setState(() {
-          _samples[index] = embedding;
-          _notice = null;
-        });
-        if (_samples.every((s) => s != null)) {
-          await controller.saveEnrollment([for (final s in _samples) s!]);
-          if (!mounted) return;
-          setState(() => _notice = '机主声纹已保存，下一通通话自动生效');
-        }
+      if (slot == null) return;
+      final isWake = slot.startsWith('wake:');
+      final index = int.parse(slot.split(':').last);
+      final embedding = await controller.extractSampleFromWav(wav, short: isWake);
+      if (!mounted) return;
+      if (embedding == null) {
+        setState(() => _notice = isWake ? '没听清，请靠近手机把这个词再说一遍' : '这句话太短或声音太轻，请完整读完提示句子');
+        return;
       }
+      setState(() {
+        if (isWake) {
+          _wakeSamples[index] = embedding;
+        } else {
+          _chatSamples[index] = embedding;
+        }
+        _notice = null;
+      });
+      await _saveEnrollment();
     } catch (e) {
       if (mounted) setState(() => _notice = '处理失败：$e');
     } finally {
       if (mounted) {
         setState(() {
-          _recordingIndex = null;
+          _recordingSlot = null;
           _verifyingSample = false;
           _busy = false;
           _level = 0;
         });
       }
     }
+  }
+
+  /// 两组样本各存各的：唤醒词一组、日常短话一组；哪组还没录就留空。
+  Future<void> _saveEnrollment() async {
+    final controller = ref.read(voiceprintProvider.notifier);
+    final wake = [for (final s in _wakeSamples) ?s];
+    final chat = [for (final s in _chatSamples) ?s];
+    if (wake.isEmpty && chat.isEmpty) return;
+    await controller.saveEnrollment(
+      chat,
+      wakeSamples: wake,
+      sensitivity: ref.read(callSettingsProvider).voiceprintSensitivity,
+    );
+    if (!mounted) return;
+    final parts = <String>[
+      if (wake.isNotEmpty) '唤醒词 ${wake.length}/${_wakeSamples.length} 遍',
+      if (chat.isNotEmpty) '日常短话 ${chat.length}/${_chatSamples.length} 句',
+    ];
+    setState(() => _notice = '已保存（${parts.join('、')}），下一通通话自动生效');
+  }
+
+  Future<void> _setSensitivity(VoiceprintSensitivity value) async {
+    final calls = ref.read(callSettingsProvider.notifier);
+    await calls.edit((saved) => saved.copyWith(voiceprintSensitivity: value));
+    if (!mounted) return;
+    await ref.read(voiceprintProvider.notifier).setSensitivity(value);
   }
 
   @override
@@ -197,37 +253,66 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
               ),
           ],
         ),
-        if (vp.modelReady)
+        if (vp.modelReady) ...[
           SettingsSection(
-            title: '录入机主声纹（3 句短话，约 15 秒）',
+            title: '声纹灵敏度',
+            footer: const Text('宽松更容易认成机主，严格更挑；换档对下一句立即生效，不用重录。'),
+            children: [
+              SettingsTile(
+                key: const ValueKey('voiceprint-sensitivity'),
+                title: '灵敏档位',
+                value: SegmentedButton<VoiceprintSensitivity>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: VoiceprintSensitivity.loose, label: Text('宽松')),
+                    ButtonSegment(value: VoiceprintSensitivity.balanced, label: Text('适中')),
+                    ButtonSegment(value: VoiceprintSensitivity.strict, label: Text('严格')),
+                  ],
+                  selected: {call.voiceprintSensitivity},
+                  onSelectionChanged: (values) => unawaited(_setSensitivity(values.first)),
+                ),
+              ),
+            ],
+          ),
+          SettingsSection(
+            title: '① 唤醒词同通道录入',
             footer: _notice != null
                 ? Text(_notice!, style: TextStyle(color: theme.colorScheme.primary))
                 : inCall
                 ? Text('当前正在通话中，请先挂断通话后再录音录入声纹', style: TextStyle(color: theme.colorScheme.error))
-                : null,
+                : const Text('每个词录 3 遍：一遍靠近手机，两遍把手机放在桌上正常说话。'),
             children: [
-              if (vp.enrolled) ...[
+              if (vp.enrolled)
                 SettingsTile(
                   title: '当前声纹状态',
-                  value: const Text('已录入'),
+                  value: Text(
+                    vp.profile == null
+                        ? '已录入'
+                        : '已录入（唤醒词 ${vp.profile!.wakeSamples.length} 条 · 日常 ${vp.profile!.chatSamples.length} 条）',
+                  ),
                 ),
+              if (_hasAnySample || vp.enrolled)
                 SettingsTile(
                   key: const ValueKey('voiceprint-verify-test'),
                   title: _verifyingSample ? '正在录音…点击「说完了」' : '验证一下是不是我',
-                  subtitle: _verifyResult ?? '说一句 1 秒以上的话，测试匹配度',
+                  subtitle: _verifyResult ?? '说一句 1 秒以上的话，测试真实匹配度',
                   onTap: inCall || _busy
                       ? null
                       : _verifyingSample
                       ? () => unawaited(_stopRecord())
                       : () => unawaited(_startRecord(verify: true)),
                 ),
+              if (_hasAnySample || vp.enrolled)
                 SettingsTile(
                   key: const ValueKey('voiceprint-clear'),
                   title: '清除已录入声纹',
                   onTap: () {
                     setState(() {
-                      for (var i = 0; i < _samples.length; i++) {
-                        _samples[i] = null;
+                      for (var i = 0; i < _wakeSamples.length; i++) {
+                        _wakeSamples[i] = null;
+                      }
+                      for (var i = 0; i < _chatSamples.length; i++) {
+                        _chatSamples[i] = null;
                       }
                       _verifyResult = null;
                       _notice = '已清除机主声纹';
@@ -235,25 +320,47 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
                     unawaited(ref.read(voiceprintProvider.notifier).clearEnrollment());
                   },
                 ),
-              ],
-              for (var i = 0; i < _enrollPrompts.length; i++)
+              for (var i = 0; i < _wakeSamples.length; i++)
                 SettingsTile(
-                  key: ValueKey('voiceprint-enroll-$i'),
-                  title: '第 ${i + 1}/3 句：${_enrollPrompts[i]}',
-                  subtitle: _recordingIndex == i
-                      ? '正在录音（音量 ${(_level * 100).round()}%），读完后点右侧「说完了」'
-                      : _samples[i] != null
+                  key: ValueKey('voiceprint-wake-$i'),
+                  title: '第 ${i + 1} 条：「${_wakeWords[_wakeSlot(i).word]}」第 ${_wakeSlot(i).repeat + 1} 遍',
+                  subtitle: _recordingSlot == 'wake:$i'
+                      ? '正在录音（音量 ${(_level * 100).round()}%），念完后点右侧「说完了」'
+                      : _wakeSamples[i] != null
                       ? '已录入（点击可重录）'
                       : '点击开始录音',
-                  value: Text(_recordingIndex == i ? '说完了' : (_samples[i] != null ? '已录' : '录音')),
+                  value: Text(_recordingSlot == 'wake:$i' ? '说完了' : (_wakeSamples[i] != null ? '已录' : '录音')),
                   onTap: inCall || _busy
                       ? null
-                      : _recordingIndex == i
+                      : _recordingSlot == 'wake:$i'
                       ? () => unawaited(_stopRecord())
-                      : () => unawaited(_startRecord(enrollIndex: i)),
+                      : () => unawaited(_startRecord(slot: 'wake:$i')),
                 ),
             ],
           ),
+          SettingsSection(
+            title: '② 日常对话短句（可选）',
+            footer: const Text('录了它们，唤醒后说话更高分，能跳过慢通道直接回答。'),
+            children: [
+              for (var i = 0; i < _chatSamples.length; i++)
+                SettingsTile(
+                  key: ValueKey('voiceprint-chat-$i'),
+                  title: '第 ${i + 1}/${_chatSamples.length} 句：${_chatPrompts[i]}',
+                  subtitle: _recordingSlot == 'chat:$i'
+                      ? '正在录音（音量 ${(_level * 100).round()}%），读完后点右侧「说完了」'
+                      : _chatSamples[i] != null
+                      ? '已录入（点击可重录）'
+                      : '点击开始录音',
+                  value: Text(_recordingSlot == 'chat:$i' ? '说完了' : (_chatSamples[i] != null ? '已录' : '录音')),
+                  onTap: inCall || _busy
+                      ? null
+                      : _recordingSlot == 'chat:$i'
+                      ? () => unawaited(_stopRecord())
+                      : () => unawaited(_startRecord(slot: 'chat:$i')),
+                ),
+            ],
+          ),
+        ],
       ],
     );
   }

@@ -113,6 +113,19 @@ abstract class VoiceBridge {
   Future<void> cancel();
 }
 
+/// Records [maxSeconds] on the call's own audio path when this bridge can, and
+/// the ordinary way when it cannot.
+///
+/// The owner voiceprint is enrolled and checked there, because that is the path
+/// its scores are compared on. A bridge without that channel (a test fake, a host
+/// without the native plugin) still records — just on the plain path.
+Future<void> startCallChannelRecording(VoiceBridge bridge, {required int maxSeconds}) {
+  if (bridge is MethodChannelVoiceBridge) {
+    return bridge.startCallRecorder(maxSeconds: maxSeconds);
+  }
+  return bridge.startRecorder(maxSeconds: maxSeconds);
+}
+
 class MethodChannelVoiceBridge implements VoiceBridge {
   static const _methods = MethodChannel('dsh/voice');
 
@@ -189,6 +202,21 @@ class MethodChannelVoiceBridge implements VoiceBridge {
   Future<void> startRecorder({required int maxSeconds}) {
     _session = ++_nextSession;
     return _methods.invokeMethod<void>('startRecorder', {'maxSeconds': maxSeconds, 'sessionId': _session});
+  }
+
+  /// 通话同通道录音（Batch 2 §6.1 / §6.4）：同一个 `startRecorder`，多带一个
+  /// `callChannel: true`。原生侧据此把音频模式切到通话、路由到外放、优先用
+  /// `VOICE_COMMUNICATION` 音源并挂上回声消除。
+  ///
+  /// 不是接口上的方法：这条通道是语音通话专用的，聊天页的普通语音输入不该看见它，
+  /// 别人的 [VoiceBridge] 实现也不用跟着改。要录音请用 [startCallChannelRecording]。
+  Future<void> startCallRecorder({required int maxSeconds}) {
+    _session = ++_nextSession;
+    return _methods.invokeMethod<void>('startRecorder', {
+      'maxSeconds': maxSeconds,
+      'sessionId': _session,
+      'callChannel': true,
+    });
   }
 
   @override

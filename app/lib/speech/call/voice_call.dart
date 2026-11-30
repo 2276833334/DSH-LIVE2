@@ -920,11 +920,20 @@ class VoiceCallController extends ChangeNotifier {
     // A later recognition has the last word: this one is stale.
     if (mine != _recognizing) return;
     text = _takeMergeParts(text);
+    // 方案 A（Batch 2 §6.3）：声纹先于词库与任务。
+    //
+    // 为什么要提到这里：原来声纹是在「别念了 / 停 / 别做了」都执行完之后才验的，
+    // 于是旁人或电视一句话就能把 AI 叫停，甚至直接启动手机任务。现在先验声纹：
+    // 明确不是机主时，这些直接动作全部交给慢通道复核。
+    final acoustics = analyzeWavAcoustics(wav, duration: duration, speechDuration: speechDuration);
+    final speakerResult = speakerFuture == null ? SpeakerMatchResult.skipped : await speakerFuture;
+    if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
+    final stranger = tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger;
     // 别念了 / 停止播报 while a reply is being read (or still on its way): only the
     // reading stops. Judged before [_cutIn], which would end the turn and send
     // the words on as a message — and kept even when the reading happened to
     // finish while they were being made out.
-    if (stopReading(text, tuning: tuning) && (over || _out != null || !_replyDone)) {
+    if (!stranger && stopReading(text, tuning: tuning) && (over || _out != null || !_replyDone)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'hush');
       _hushReading();
       return;
@@ -933,12 +942,13 @@ class VoiceCallController extends ChangeNotifier {
     // words — not for a turn of its own. Nothing is sent, nothing is
     // interrupted, and the rest is read from where the reading stopped, so
     // neither what was queued behind it nor what arrived meanwhile is skipped.
-    if (_over && asksResume(text)) {
+    if (!stranger && _over && asksResume(text)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'resume');
       _carryOn(resume: true);
       return;
     }
-    final taken = over ? overWords(text, tuning: tuning) : OverWords.speech;
+    // 旁人说的「停 / 别念了 / 别做了」不算局部命令：它们不过本地词库，一并送去复核。
+    final taken = (!stranger && over) ? overWords(text, tuning: tuning) : OverWords.speech;
     if (taken == OverWords.backchannel && _over) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'backchannel');
       _carryOn(resume: true);
@@ -960,37 +970,17 @@ class VoiceCallController extends ChangeNotifier {
     // The phone task the call follows: its request, 查到哪了 and 别做了 are the
     // task's, never the chat's. Judged before [_cutIn], which would end the
     // conversation's turn — the task is not that turn, and it keeps running.
-    if (taken == OverWords.speech && _hasMeaningfulWords(text) && (tasks?.handles(text) ?? false)) {
+    if (!stranger && taken == OverWords.speech && _hasMeaningfulWords(text) && (tasks?.handles(text) ?? false)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'task');
       await _takeTask(text);
       return;
     }
-    final acoustics = analyzeWavAcoustics(wav, duration: duration, speechDuration: speechDuration);
-    final speakerResult = speakerFuture == null ? SpeakerMatchResult.skipped : await speakerFuture;
-    if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
-
-    if (tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger) {
-      _emitSample(
-        wav,
-        duration,
-        speechDuration,
-        liveCaption,
-        text,
-        _over ? 'voiceprint_stranger_over' : 'voiceprint_stranger_idle',
-        acoustics: acoustics,
-        speakerMatch: speakerResult,
-      );
-      if (_over) {
-        _carryOn(resume: true);
-      } else if (_phase == CallPhase.thinking || _phase == CallPhase.hearing) {
-        _set(_out == null ? CallPhase.listening : CallPhase.speaking);
-      }
-      return;
-    }
-
     final judge = turnJudge;
     final judgeOver = _over && tuning.fastSlowGate && !_heldByFastStop;
     final judgeIdleUncertain = !_over && tuning.voiceprintGuard && speakerResult.kind == SpeakerMatchKind.uncertain;
+    // 唤醒后声纹低与明确旁人都不再硬杀（Batch 2 §6.3.1 / §6.3.3）：
+    // 只把声纹作为 speakerHint 附给 Flash，由它判这句话是不是对 AI 说的。
+    final judgeStranger = tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger;
     final smartRouteCandidate = !_over &&
         tuning.fastSlowGate &&
         isLikelySmartRouteCandidate(
@@ -1004,7 +994,7 @@ class VoiceCallController extends ChangeNotifier {
     if (judge != null &&
         taken == OverWords.speech &&
         _hasMeaningfulWords(text) &&
-        (judgeOver || judgeIdleUncertain || smartRouteCandidate)) {
+        (judgeOver || judgeIdleUncertain || judgeStranger || smartRouteCandidate)) {
       VoiceJudgeResult verdict;
       try {
         verdict = await judge(
@@ -1029,10 +1019,13 @@ class VoiceCallController extends ChangeNotifier {
       }
       if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
       var effectiveAction = verdict.action;
+      // 只对「近场、声纹不是旁人」的路由候选兜回 TALK：明确是旁人时，
+      // Flash 说 IGNORE 就照办，不硬把它拉回来。
       if (effectiveAction == VoiceJudgeAction.ignore &&
           smartRouteCandidate &&
           !judgeOver &&
-          !judgeIdleUncertain) {
+          !judgeIdleUncertain &&
+          !judgeStranger) {
         effectiveAction = VoiceJudgeAction.talk;
       }
       judgeAction = effectiveAction.name;

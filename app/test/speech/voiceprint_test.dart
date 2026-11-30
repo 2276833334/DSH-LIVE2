@@ -74,7 +74,7 @@ void main() {
     test('OwnerVoiceprintProfile.verify distinguishes owner, uncertain, stranger, and dim mismatch', () {
       final profile = OwnerVoiceprintProfile(
         dim: 4,
-        samples: [
+        chatSamples: [
           Float32List.fromList([1, 0, 0, 0]),
           Float32List.fromList([0.98, 0.1, 0, 0]),
           Float32List.fromList([0.99, -0.1, 0, 0]),
@@ -105,7 +105,7 @@ void main() {
 
       final profile = OwnerVoiceprintProfile(
         dim: 3,
-        samples: [Float32List.fromList([1, 0, 0])],
+        chatSamples: [Float32List.fromList([1, 0, 0])],
         updatedAt: DateTime.utc(2026, 11, 27),
       );
       await store.save(profile);
@@ -116,6 +116,142 @@ void main() {
 
       await store.clear();
       expect(await store.load(), isNull);
+    });
+  });
+
+  // ── Batch 2 §6.5：v1 兼容、v2 双样本集、350ms 短词、三档阈值 ──────────
+
+  group('声纹配置文件 v2（Batch 2 §6.2）', () {
+    final a = Float32List.fromList([1, 0, 0, 0]);
+    final b = Float32List.fromList([0.98, 0.15, 0, 0]);
+    final c = Float32List.fromList([0.99, -0.12, 0, 0]);
+
+    test('v1 旧 JSON 照旧能读：samples 归入 chatSamples，唤醒时降级比它', () {
+      final v1 = {
+        'v': 1,
+        'dim': 4,
+        'samples': [
+          [1, 0, 0, 0],
+          [0.98, 0.15, 0, 0],
+        ],
+        'updatedAt': '2026-11-20T10:00:00.000Z',
+      };
+      final profile = OwnerVoiceprintProfile.fromJson(v1);
+      expect(profile, isNotNull);
+      expect(profile!.dim, 4);
+      expect(profile.chatSamples, hasLength(2), reason: 'v1 的那一组样本归入日常样本');
+      expect(profile.wakeSamples, isEmpty, reason: 'v1 没有唤醒词专属样本');
+      expect(profile.updatedAt, DateTime.utc(2026, 11, 20, 10));
+      // 唤醒评分没有专属样本时降级比日常样本，仍然比得出来。
+      final score = profile.verifyWake(a);
+      expect(score.kind, SpeakerMatchKind.owner);
+    });
+
+    test('v2 双样本集序列化后原样读回，wake 与 chat 各自独立', () {
+      final profile = OwnerVoiceprintProfile(
+        dim: 4,
+        chatSamples: [a, b],
+        wakeSamples: [a, c],
+        updatedAt: DateTime.utc(2026, 11, 29, 8),
+      );
+      final restored = OwnerVoiceprintProfile.fromJson(profile.toJson());
+      expect(restored, isNotNull);
+      expect(restored!.chatSamples, hasLength(2));
+      expect(restored.wakeSamples, hasLength(2));
+      expect(restored.sensitivity, VoiceprintSensitivity.balanced);
+      expect(restored.updatedAt, DateTime.utc(2026, 11, 29, 8));
+      // 两组分别比对：一个只像唤醒词样本、不像日常样本的声音，
+      // verifyWake 认成机主，而 verifyChat 的分数会低得多。
+      final wakeOnly = Float32List.fromList([0.97, -0.2, 0, 0]);
+      expect(profile.verifyWake(wakeOnly).kind, SpeakerMatchKind.owner);
+      expect(
+        profile.verifyChat(wakeOnly).score!,
+        lessThan(profile.verifyWake(wakeOnly).score!),
+        reason: '唤醒词样本与日常样本是分开比的两组',
+      );
+    });
+
+    test('v2 的空 wakeSamples 仍能读：只录了日常短话也算已录入', () {
+      final json = OwnerVoiceprintProfile(
+        dim: 4,
+        chatSamples: [a],
+        updatedAt: DateTime.utc(2026, 11, 29),
+      ).toJson();
+      expect(json.containsKey('wakeSamples'), isFalse, reason: '没有唤醒词样本时不写这一项');
+      final restored = OwnerVoiceprintProfile.fromJson(json);
+      expect(restored, isNotNull);
+      expect(restored!.wakeSamples, isEmpty);
+      expect(restored.verifyChat(a).kind, SpeakerMatchKind.owner);
+    });
+
+    test('350 ms 的短唤醒词不再被 too_short 挡掉', () {
+      // 5600 samples @16k = 350 ms，正是新设的下限。
+      final wav = _toneWav(amplitude: 5000, frames: 18); // 18 × 320 = 5760 samples
+      final active = wavToActiveFloat32Samples(wav, minSamples: 5600);
+      expect(active, isNotNull, reason: '350 ms 的样本要能提出来');
+      expect(active!.length, greaterThanOrEqualTo(5600));
+      // 旧的 ≥ 0.8 s 门槛则还是会把它挡在外面。
+      expect(wavToActiveFloat32Samples(wav, minSamples: 12800), isNull);
+    });
+
+    test('三档灵敏度：宽松 < 适中 < 严格；播报急停比唤醒各宽 0.06', () {
+      expect(VoiceprintSensitivity.loose.wakeThreshold, 0.30);
+      expect(VoiceprintSensitivity.balanced.wakeThreshold, 0.38);
+      expect(VoiceprintSensitivity.strict.wakeThreshold, 0.46);
+      for (final tier in VoiceprintSensitivity.values) {
+        expect(tier.bargeInThreshold, closeTo(tier.wakeThreshold - 0.06, 1e-9));
+      }
+      expect(VoiceprintSensitivity.loose.chatOwnerThreshold, 0.42);
+      expect(VoiceprintSensitivity.balanced.chatOwnerThreshold, 0.50);
+      expect(VoiceprintSensitivity.strict.chatOwnerThreshold, 0.58);
+      expect(VoiceprintSensitivity.loose.chatStrangerThreshold, 0.25);
+      expect(VoiceprintSensitivity.balanced.chatStrangerThreshold, 0.30);
+      expect(VoiceprintSensitivity.strict.chatStrangerThreshold, 0.36);
+    });
+
+    test('selfBaseline 温和钳位：样本之间本来就低时，阈值跟着往下贴一点', () {
+      // 样本两两只在 0.55 上下：基准就是 0.55 左右。
+      final tight = OwnerVoiceprintProfile(
+        dim: 3,
+        chatSamples: [Float32List.fromList([1, 0, 0]), Float32List.fromList([0.55, 0.84, 0])],
+        updatedAt: DateTime.utc(2026, 11, 29),
+      );
+      expect(tight.selfBaseline, isNotNull);
+      expect(tight.selfBaseline!, lessThan(0.9));
+      // 适中档 0.50 没被抬高：钳位只往下贴，不往上顶。
+      expect(clampByBaseline(0.50, tight.selfBaseline), lessThanOrEqualTo(0.50));
+      // 严格档 0.58 会被贴到基准附近，但不会掉到 0.20 以下。
+      final clamped = clampByBaseline(0.58, tight.selfBaseline);
+      expect(clamped, lessThanOrEqualTo(0.58));
+      expect(clamped, greaterThanOrEqualTo(0.20));
+      // 没有基准时原样返回。
+      expect(clampByBaseline(0.58, null), 0.58);
+    });
+
+    test('档位存盘与读回：宽松录的，读回来还是宽松', () {
+      final profile = OwnerVoiceprintProfile(
+        dim: 4,
+        chatSamples: [a, b],
+        wakeSamples: [a],
+        updatedAt: DateTime.utc(2026, 11, 29),
+        sensitivity: VoiceprintSensitivity.loose,
+      );
+      final restored = OwnerVoiceprintProfile.fromJson(profile.toJson());
+      expect(restored!.sensitivity, VoiceprintSensitivity.loose);
+      // 宽松档对同一段声音更愿意认成机主。
+      final edge = Float32List.fromList([0.6, 0.8, 0, 0]);
+      expect(
+        profile.verifyWake(edge).kind,
+        anyOf(SpeakerMatchKind.owner, SpeakerMatchKind.uncertain),
+      );
+      final strict = OwnerVoiceprintProfile(
+        dim: 4,
+        chatSamples: [a, b],
+        wakeSamples: [a],
+        updatedAt: DateTime.utc(2026, 11, 29),
+        sensitivity: VoiceprintSensitivity.strict,
+      );
+      expect(strict.verifyWake(edge).score, profile.verifyWake(edge).score);
     });
   });
 
@@ -190,11 +326,12 @@ void main() {
       );
     }
 
-    test('stranger speech during playback and idle is silently dropped without calling slow judge', () async {
+    test('旁人插话不再硬杀：交给慢通道复核，IGNORE 才不接', () async {
+      // Batch 2 §6.3.1：唤醒后声纹 stranger 不再直接丢弃，也不再直接停
+      // 播报；只把声纹作为 judgeHint 附给 Flash。
       final call = makeController();
       await call.start();
 
-      // Owner starts a turn.
       nextSpeakerResult = const SpeakerMatchResult(kind: SpeakerMatchKind.owner, score: 0.78, reason: 'owner');
       cloud.text = '讲个故事';
       audio.emit(const SpeechStart(over: false));
@@ -207,27 +344,55 @@ void main() {
       outs.last.emit(const SpeechOutStarted());
       await _pump();
 
-      // Bystander talks over playback -> hard rejected by voiceprint, slow judge NOT called.
+      // 旁人插话：进 slow judge，由它判是不是在对 AI 说话。
       nextSpeakerResult = const SpeakerMatchResult(kind: SpeakerMatchKind.stranger, score: 0.18, reason: 'stranger');
+      nextJudgeAction = VoiceJudgeAction.ignore;
       cloud.text = '你晚上吃什么呀';
       audio.emit(const SpeechStart(over: true));
-      call.live('你晚上吃什么呀');
       await _pump();
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 1200)));
       await _pump();
-      expect(judged, isEmpty);
-      expect(outs.last.stopped, isFalse);
+      expect(judged.length, 1, reason: '声纹不硬杀：交给慢通道');
+      expect(judged.single.speakerHint, contains('非机主旁人'));
+      expect(outs.last.stopped, isFalse, reason: 'IGNORE 不停播报');
       expect(conversation.sent, ['讲个故事']);
 
-      // Finish playback -> idle bystander -> hard rejected, slow judge NOT called.
+      // 待机时旁人说话：同样先过慢通道，IGNORE 就不回。
       outs.last.emit(const SpeechOutDone());
       await _pump();
+      cloud.text = '你晚上吃什么呀';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 1200)));
       await _pump();
-      expect(judged, isEmpty);
+      expect(judged.length, 2);
       expect(conversation.sent, ['讲个故事']);
       expect(call.phase, CallPhase.listening);
+      call.hangUp();
+    });
+
+    test('机主在播报中插话：声纹 owner 照常进慢通道，TALK 就接', () async {
+      final call = makeController();
+      await call.start();
+
+      nextSpeakerResult = const SpeakerMatchResult(kind: SpeakerMatchKind.owner, score: 0.80, reason: 'owner');
+      cloud.text = '讲个故事';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 1200)));
+      await _pump();
+      conversation.reply('从前有座山。', done: false);
+      await _pump();
+      outs.last.emit(const SpeechOutStarted());
+      await _pump();
+
+      nextJudgeAction = VoiceJudgeAction.talk;
+      cloud.text = '不对，我说的不是这个';
+      audio.emit(const SpeechStart(over: true));
+      await _pump();
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 1200)));
+      await _pump();
+
+      expect(judged.length, 1);
+      expect(conversation.sent.last, '不对，我说的不是这个');
       call.hangUp();
     });
 

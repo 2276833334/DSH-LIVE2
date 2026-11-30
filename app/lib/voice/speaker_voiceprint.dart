@@ -148,81 +148,247 @@ Float32List? wavToActiveFloat32Samples(Uint8List wav, {int minSamples = 9600}) {
   return null;
 }
 
+/// 声纹灵敏度（Batch 2 §6.2）：三档，默认适中。
+///
+/// 一个阈值吃不下所有人的麦克风与房间：开放环境、手机摆桌上、人离麦
+/// 远一点，分数就会低。三档把「宁可少认」与「宁可多认」交给人选。
+enum VoiceprintSensitivity { loose, balanced, strict }
+
+extension VoiceprintSensitivityTiers on VoiceprintSensitivity {
+  /// 待机唤醒词阈值（verifyWake）：短得只有一两个字，分数天生偏低。
+  double get wakeThreshold => switch (this) {
+    VoiceprintSensitivity.loose => 0.30,
+    VoiceprintSensitivity.balanced => 0.38,
+    VoiceprintSensitivity.strict => 0.46,
+  };
+
+  /// 播报中 KWS 急停阈值：在唤醒阈值上再放宽 0.06。
+  /// 大声外放时回声会把分数拉低，这里要比待机时宽一点。
+  double get bargeInThreshold => wakeThreshold - 0.06;
+
+  /// 唤醒后对话直通与旁人的阈值（verifyChat）。
+  double get chatOwnerThreshold => switch (this) {
+    VoiceprintSensitivity.loose => 0.42,
+    VoiceprintSensitivity.balanced => 0.50,
+    VoiceprintSensitivity.strict => 0.58,
+  };
+
+  double get chatStrangerThreshold => switch (this) {
+    VoiceprintSensitivity.loose => 0.25,
+    VoiceprintSensitivity.balanced => 0.30,
+    VoiceprintSensitivity.strict => 0.36,
+  };
+}
+
+/// 录入时算出来的「自己的分数」基准带宽度：各样本两两的余弦相似度均值。
+///
+/// 为什么要它：有人的样本之间本就只有 0.45，拿 0.55 当硬门槛就永远认不出自己；
+/// 反之有人的样本很稳定，0.55 对他又太宽。所以把用户选的阈值往自己的
+/// 基准靠一点，但只准往下贴一小段（钳位 -0.06），防止把“谁都算机主”。
+double clampByBaseline(double threshold, double? selfBaseline) {
+  if (selfBaseline == null) return threshold;
+  final floor = (selfBaseline - 0.06).clamp(0.20, 1.0);
+  return math.min(threshold, math.max(floor, threshold - 0.06));
+}
+
 @immutable
 class OwnerVoiceprintProfile {
   OwnerVoiceprintProfile({
     required this.dim,
-    required List<Float32List> samples,
+    required List<Float32List> chatSamples,
+    List<Float32List> wakeSamples = const [],
     required this.updatedAt,
-  })  : samples = List.unmodifiable([for (final s in samples) l2Normalize(s)]),
-        centroid = centroidEmbedding(samples);
+    this.sensitivity = VoiceprintSensitivity.balanced,
+  })  : chatSamples = List.unmodifiable([for (final s in chatSamples) l2Normalize(s)]),
+        wakeSamples = List.unmodifiable([for (final s in wakeSamples) l2Normalize(s)]),
+        chatCentroid = centroidEmbedding(chatSamples),
+        wakeCentroid = centroidEmbedding(wakeSamples),
+        selfBaseline = _baselineOf(chatSamples);
 
   final int dim;
-  final List<Float32List> samples;
-  final Float32List centroid;
+
+  /// 录入时写下的版本：1 是只有一组样本的旧格式，2 是嗤醒词与日常分开的双样本集。
+  static const int version = 2;
+
+  /// 嗤醒词专属样本（「搭档」这种两三个字的短句）。
+  final List<Float32List> wakeSamples;
+  final Float32List wakeCentroid;
+
+  /// 日常短话样本（录入时的整句话）。
+  final List<Float32List> chatSamples;
+  final Float32List chatCentroid;
+
+  /// 录入时算出的自己的分数基准（样本两两相似度均值）。
+  final double? selfBaseline;
+
   final DateTime updatedAt;
 
+  /// 录入时用的灵敏度；调整后只影响本地比对，不改已录样本。
+  final VoiceprintSensitivity sensitivity;
+
+  /// 旧格式的叫法：日常短话样本。
+  List<Float32List> get samples => chatSamples;
+  Float32List get centroid => chatCentroid;
+
+  VoiceprintSensitivity get tier => sensitivity;
+
+  static double? _baselineOf(List<Float32List> samples) {
+    if (samples.length < 2) return null;
+    var sum = 0.0;
+    var pairs = 0;
+    for (var i = 0; i < samples.length; i++) {
+      for (var j = i + 1; j < samples.length; j++) {
+        sum += cosineSimilarity(samples[i], samples[j]);
+        pairs++;
+      }
+    }
+    return pairs == 0 ? null : sum / pairs;
+  }
+
+  /// 对一组样本比对：先看均值，再看最像的那一个（打九五折），
+  /// 取两者中更高的那个——跟旧版一样，只是舍入那一组可选样本。
+  double _scoreAgainst(Float32List norm, List<Float32List> against, Float32List centroidOfThem) {
+    if (against.isEmpty) return -1.0;
+    final centroidScore = cosineSimilarity(norm, centroidOfThem);
+    var bestSample = -1.0;
+    for (final s in against) {
+      final sc = cosineSimilarity(norm, s);
+      if (sc > bestSample) bestSample = sc;
+    }
+    return math.max(centroidScore, bestSample * 0.95);
+  }
+
+  /// 旧接口：按给定阈值比对日常样本（与旧版一样），只多了一层
+  /// 「按自己的基准钳位」的保底。新代码用 [verifyWake] / [verifyBargeIn] / [verifyChat]。
   SpeakerMatchResult verify(
     Float32List candidate, {
     double ownerThreshold = 0.55,
     double strangerThreshold = 0.35,
   }) {
-    if (candidate.length != dim || dim <= 0 || samples.isEmpty) {
-      return SpeakerMatchResult.skipped;
-    }
+    if (candidate.length != dim || dim <= 0) return SpeakerMatchResult.skipped;
     final norm = l2Normalize(candidate);
+    if (_isSilent(norm)) return SpeakerMatchResult.skipped;
+    final source = chatSamples.isNotEmpty ? chatSamples : wakeSamples;
+    final centroidOfSource = chatSamples.isNotEmpty ? chatCentroid : wakeCentroid;
+    if (source.isEmpty) return SpeakerMatchResult.skipped;
+    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    return _classify(
+      effective,
+      owner: clampByBaseline(ownerThreshold, selfBaseline),
+      stranger: strangerThreshold,
+    );
+  }
+
+  /// 待机唤醒词，用这个轴心的阈值算法（Batch 2 §6.2）。
+  SpeakerMatchResult verifyWake(Float32List candidate) {
+    if (candidate.length != dim || dim <= 0) return SpeakerMatchResult.skipped;
+    final norm = l2Normalize(candidate);
+    if (_isSilent(norm)) return SpeakerMatchResult.skipped;
+    final source = wakeSamples.isNotEmpty ? wakeSamples : chatSamples;
+    final centroidOfSource = wakeSamples.isNotEmpty ? wakeCentroid : chatCentroid;
+    if (source.isEmpty) return SpeakerMatchResult.skipped;
+    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    final threshold = clampByBaseline(sensitivity.wakeThreshold, selfBaseline);
+    return _classify(effective, owner: threshold, stranger: threshold - 0.08);
+  }
+
+  /// 播报中急停：阈值比唤醒时再放宽 0.06。
+  SpeakerMatchResult verifyBargeIn(Float32List candidate) {
+    if (candidate.length != dim || dim <= 0) return SpeakerMatchResult.skipped;
+    final norm = l2Normalize(candidate);
+    if (_isSilent(norm)) return SpeakerMatchResult.skipped;
+    final source = chatSamples.isNotEmpty ? chatSamples : wakeSamples;
+    final centroidOfSource = chatSamples.isNotEmpty ? chatCentroid : wakeCentroid;
+    if (source.isEmpty) return SpeakerMatchResult.skipped;
+    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    final threshold = clampByBaseline(sensitivity.bargeInThreshold, selfBaseline);
+    return _classify(effective, owner: threshold, stranger: threshold - 0.08);
+  }
+
+  /// 唤醒后的日常对话：短话句分数天生更低，阈值也更低。
+  SpeakerMatchResult verifyChat(Float32List candidate) {
+    if (candidate.length != dim || dim <= 0) return SpeakerMatchResult.skipped;
+    final norm = l2Normalize(candidate);
+    if (_isSilent(norm)) return SpeakerMatchResult.skipped;
+    final source = chatSamples.isNotEmpty ? chatSamples : wakeSamples;
+    final centroidOfSource = chatSamples.isNotEmpty ? chatCentroid : wakeCentroid;
+    if (source.isEmpty) return SpeakerMatchResult.skipped;
+    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    return _classify(
+      effective,
+      owner: clampByBaseline(sensitivity.chatOwnerThreshold, selfBaseline),
+      stranger: sensitivity.chatStrangerThreshold,
+    );
+  }
+
+  static bool _isSilent(Float32List norm) {
     var normSq = 0.0;
     for (final x in norm) {
       normSq += x * x;
     }
-    if (normSq <= 1e-6) return SpeakerMatchResult.skipped;
+    return normSq <= 1e-6;
+  }
 
-    final centroidScore = cosineSimilarity(norm, centroid);
-    var bestSample = -1.0;
-    for (final s in samples) {
-      final sc = cosineSimilarity(norm, s);
-      if (sc > bestSample) bestSample = sc;
-    }
-    final effective = math.max(centroidScore, bestSample * 0.95);
-    if (effective >= ownerThreshold) {
+  static SpeakerMatchResult _classify(double effective, {required double owner, required double stranger}) {
+    if (effective >= owner) {
       return SpeakerMatchResult(kind: SpeakerMatchKind.owner, score: effective, reason: 'owner');
     }
-    if (effective < strangerThreshold) {
+    if (effective < stranger) {
       return SpeakerMatchResult(kind: SpeakerMatchKind.stranger, score: effective, reason: 'stranger');
     }
     return SpeakerMatchResult(kind: SpeakerMatchKind.uncertain, score: effective, reason: 'uncertain');
   }
 
   Map<String, Object?> toJson() => {
-    'v': 1,
+    'v': version,
     'dim': dim,
-    'samples': [
-      for (final s in samples) [for (final x in s) x],
+    'chatSamples': [
+      for (final s in chatSamples) [for (final x in s) x],
     ],
+    if (wakeSamples.isNotEmpty)
+      'wakeSamples': [
+        for (final s in wakeSamples) [for (final x in s) x],
+      ],
+    if (selfBaseline != null) 'selfBaseline': selfBaseline,
+    'sensitivity': sensitivity.name,
     'updatedAt': updatedAt.toIso8601String(),
   };
 
+  /// 读一份已存在的声纹。
+  ///
+  /// v1（只有 `samples`）照样能读：那一组样本归入 chatSamples，
+  /// 唤醒时因为没有专属样本而降级比它们——不需要重录。
   static OwnerVoiceprintProfile? fromJson(Object? raw) {
     if (raw is! Map) return null;
     final dim = raw['dim'];
-    final rawSamples = raw['samples'];
-    if (dim is! int || dim <= 0 || rawSamples is! List || rawSamples.isEmpty) return null;
-    final samples = <Float32List>[];
-    for (final item in rawSamples) {
-      if (item is! List || item.length != dim) return null;
-      final vec = Float32List(dim);
-      for (var i = 0; i < dim; i++) {
-        final v = item[i];
-        if (v is! num) return null;
-        vec[i] = v.toDouble();
+    if (dim is! int || dim <= 0) return null;
+    List<Float32List>? read(Object? value) {
+      if (value is! List) return null;
+      final out = <Float32List>[];
+      for (final item in value) {
+        if (item is! List || item.length != dim) return null;
+        final vec = Float32List(dim);
+        for (var i = 0; i < dim; i++) {
+          final v = item[i];
+          if (v is! num) return null;
+          vec[i] = v.toDouble();
+        }
+        out.add(vec);
       }
-      samples.add(vec);
+      return out;
     }
+
+    final chat = read(raw['chatSamples']) ?? read(raw['samples']);
+    if (chat == null || chat.isEmpty) return null;
+    final wake = read(raw['wakeSamples']) ?? const <Float32List>[];
     final updated = raw['updatedAt'] is String ? DateTime.tryParse(raw['updatedAt'] as String) : null;
+    final tier = VoiceprintSensitivity.values.asNameMap()[raw['sensitivity']] ?? VoiceprintSensitivity.balanced;
     return OwnerVoiceprintProfile(
       dim: dim,
-      samples: samples,
+      chatSamples: chat,
+      wakeSamples: wake,
       updatedAt: updated ?? DateTime.now(),
+      sensitivity: tier,
     );
   }
 }
