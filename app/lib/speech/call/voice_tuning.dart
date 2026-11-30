@@ -40,24 +40,24 @@ class CallPauseTuning {
   static const quick = CallPauseTuning(
     'quick',
     done: Duration(milliseconds: 200),
-    force: Duration(milliseconds: 3000),
-    hangover: Duration(milliseconds: 700),
+    force: Duration(milliseconds: 1200),
+    hangover: Duration(milliseconds: 650),
   );
 
   /// 正常: the default.
   static const normal = CallPauseTuning(
     'normal',
     done: Duration(milliseconds: 600),
-    force: Duration(milliseconds: 3500),
-    hangover: Duration(milliseconds: 1000),
+    force: Duration(milliseconds: 1600),
+    hangover: Duration(milliseconds: 950),
   );
 
   /// 耐心.
   static const patient = CallPauseTuning(
     'patient',
     done: Duration(milliseconds: 1200),
-    force: Duration(milliseconds: 5000),
-    hangover: Duration(milliseconds: 1600),
+    force: Duration(milliseconds: 2600),
+    hangover: Duration(milliseconds: 1400),
   );
 }
 
@@ -99,7 +99,6 @@ class VoiceTuning {
   const VoiceTuning({
     this.enabled = false,
     this.fastSlowGate = false,
-    this.idleFarFieldGuard = false,
     this.voiceprintGuard = false,
     this.confirmAfter = const Duration(milliseconds: 1600),
     this.liveRunes = 4,
@@ -120,9 +119,6 @@ class VoiceTuning {
   /// - Fast channel (live captions): only explicit emergency stop / hush / active-task cancel stops playback.
   /// - Slow channel (DeepSeek): full utterance is judged against context before cutting in.
   final bool fastSlowGate;
-
-  /// Scheme B: when idle/listening, far-field quiet utterances are also vetted by the slow-channel judge.
-  final bool idleFarFieldGuard;
 
   /// On-device owner voiceprint verification to filter bystander speech.
   final bool voiceprintGuard;

@@ -69,6 +69,13 @@ class NeuralGateTest {
             }
             return edges
         }
+
+        /** One frame at [probability], with any check it queued run before the next. */
+        fun step(probability: Float, sample: Short = 0): Edge {
+            val edge = feed(probability, 1, sample).firstOrNull() ?: Edge.NONE
+            while (worker.tasks.isNotEmpty()) worker.runNext()
+            return edge
+        }
         override fun close() {
             gate.close()
             while (worker.tasks.isNotEmpty()) worker.runNext()
@@ -81,8 +88,9 @@ class NeuralGateTest {
             assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
             assertEquals(emptyList<Edge>(), c.feed(0.1f, 10))
             c.worker.runNext()
-            // Not ended by the failure: 680 ms of quiet is still the turn.
-            assertEquals(emptyList<Edge>(), c.feed(0.1f, 24))
+            // Not ended by the failure: the turn lasts the 快 hangover (Batch 1 §5.5: 650 ms).
+            val hangover = (TurnPause.QUICK.hangoverMs / 20) - 10
+            assertEquals(emptyList<Edge>(), c.feed(0.1f, hangover))
             assertEquals(listOf(Edge.END), c.feed(0.1f, 1))
             c.worker.runNext()
             assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
@@ -98,17 +106,22 @@ class NeuralGateTest {
             assertEquals(emptyList<Edge>(), c.feed(0.9f, 5))
             assertEquals(emptyList<Edge>(), c.feed(0.1f, 1))
             assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
+
+            // 播报中：前 400 ms 的 SETTLE 一帧都不算，之后门槛升到 0.60。
             c.gate.reset()
             c.gate.setPlaying(true, c.now)
             assertEquals(emptyList<Edge>(), c.feed(0.9f, 20))
-            assertEquals(emptyList<Edge>(), c.feed(0.6f, 20))
-            assertEquals(emptyList<Edge>(), c.feed(0.9f, 9))
+            assertEquals(emptyList<Edge>(), c.feed(0.5f, 40))
+            // 嘴边的声音仍然算：门槛之上，凑够 140 ms 就开一轮。
+            assertEquals(emptyList<Edge>(), c.feed(0.9f, 6))
             assertEquals(listOf(Edge.START), c.feed(0.9f, 1))
         }
+        // 没有回声消除时门槛更高（0.78）：0.70 不算，0.90 算。
         Capture(echoCancelled = false).use { c ->
             c.gate.setPlaying(true, c.now)
-            assertEquals(emptyList<Edge>(), c.feed(0.8f, 40))
-            assertEquals(listOf(Edge.START), c.feed(0.9f, 10))
+            assertEquals(emptyList<Edge>(), c.feed(0.70f, 60))
+            assertEquals(emptyList<Edge>(), c.feed(0.90f, 6))
+            assertEquals(listOf(Edge.START), c.feed(0.90f, 1))
         }
     }
 
@@ -127,7 +140,8 @@ class NeuralGateTest {
             assertEquals(1000f / 32768f, c.turn.input[128000 - 3200 - 1], 0f)
             assertEquals(0f, c.turn.input.last(), 0f)
             assertEquals(listOf(Edge.END), c.feed(0.1f, 1, 0))
-            assertEquals(200L, c.gate.lastTrailingQuietMs)
+            // 判决在 200 ms 那一帧才拿到，结束落在紧接的一帧上。
+            assertEquals(TurnPause.QUICK.doneMs.toLong() + 20, c.gate.lastTrailingQuietMs)
             assertEquals(emptyList<Edge>(), c.feed(0.1f, 20, 0))
         }
     }
@@ -192,8 +206,11 @@ class NeuralGateTest {
             c.feed(0.1f, 10)
             c.turn.fails = true
             c.worker.runNext()
-            // 600 ms would have been the done wait; a failed check waits the 1 s hangover.
-            assertEquals(emptyList<Edge>(), c.feed(0.1f, 29))
+            // doneMs would have ended it sooner; a failed check waits the hangover instead
+            // (Batch 1 §5.5: 适中 950 ms).
+            // 安静已走了 20 帧（400 ms）；适中 hangover 950 ms 需要 48 帧。
+            val hangover = (TurnPause.NORMAL.hangoverMs + 19) / 20
+            assertEquals(emptyList<Edge>(), c.feed(0.1f, hangover - 20 - 1))
             assertEquals(listOf(Edge.END), c.feed(0.1f, 1))
         }
     }
@@ -217,15 +234,66 @@ class NeuralGateTest {
         }
     }
 
-    @Test fun threeSecondsOfSilenceEndsEvenWhenInferenceHasNotReturned() {
+    @Test fun theForcedEndComesWithoutWaitingForInference() {
         Capture().use { c ->
-            c.feed(0.9f, 6)
-            assertEquals(emptyList<Edge>(), c.feed(0.1f, 149))
-            assertEquals(1, c.worker.tasks.size)
+            assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
+            // 快 的硬切由 3 s 收到 1.2 s（Batch 1 §5.5）：判决还没回来，到点也结束。
+            val force = TurnPause.QUICK.forceMs / 20
+            assertEquals(emptyList<Edge>(), c.feed(0.1f, force - 1))
             assertEquals(listOf(Edge.END), c.feed(0.1f, 1))
+            assertEquals(TurnPause.QUICK.forceMs.toLong(), c.gate.lastTrailingQuietMs)
             assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
             c.worker.runNext()
             assertEquals(emptyList<Edge>(), c.feed(0.1f, 1))
+        }
+    }
+
+    @Test fun aNormalPauseIsForcedAfterOnePointSixSeconds() {
+        Capture(pause = TurnPause.NORMAL).use { c ->
+            assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
+            // 正常 的硬切由 3.5 s 收到 1.6 s：接话不再死等。
+            val force = TurnPause.NORMAL.forceMs / 20
+            assertEquals(emptyList<Edge>(), c.feed(0.1f, force - 1))
+            assertEquals(listOf(Edge.END), c.feed(0.1f, 1))
+            assertEquals(TurnPause.NORMAL.forceMs.toLong(), c.gate.lastTrailingQuietMs)
+        }
+    }
+
+    @Test fun aScoreOfThirtyFivePercentEndsNothingWithinTheFirstSecond() {
+        // 阈值 1 s 内仍是 0.50：0.35 这种「不很像说完」的分数，一秒钟里都判为还没说完。
+        Capture(pause = TurnPause.PATIENT).use { c ->
+            c.turn.value = 0.35f
+            assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
+            for (frame in 1..49) {
+                assertTrue("第 $frame 帧就结束了，1 s 内不该降阈", c.step(0.1f) == Edge.NONE)
+            }
+        }
+    }
+
+    @Test fun closedForASecondLowersTheEndThresholdToThirtyPercent() {
+        // 闭嘴满 1 s 后 END_THRESHOLD 由 0.50 平滑降到 0.30：0.35 在 1 s 之后
+        // 能判为说完，于是等 doneMs 一到就结束，不必熬到 forceMs 的硬切。
+        Capture(pause = TurnPause.PATIENT).use { c ->
+            c.turn.value = 0.35f
+            assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
+            var frames = 0
+            while (frames < TurnPause.PATIENT.forceMs / 20 && c.step(0.1f) == Edge.NONE) frames++
+            frames++
+            val quietMs = frames * 20L
+            assertTrue("1 s 之前就结束了（$quietMs ms）", quietMs > 1000L)
+            assertTrue("熬到了硬切（$quietMs ms）", quietMs < TurnPause.PATIENT.forceMs.toLong())
+            assertEquals(quietMs, c.gate.lastTrailingQuietMs)
+        }
+    }
+
+    @Test fun theLoweredThresholdStillWaitsForTheDoneWait() {
+        // 降阈不等于提前结束：耐心档的 doneMs 仍是 1.2 s，说完也要等满它。
+        Capture(pause = TurnPause.PATIENT).use { c ->
+            c.turn.value = 0.35f
+            assertEquals(listOf(Edge.START), c.feed(0.9f, 6))
+            var frames = 0
+            while (frames < TurnPause.PATIENT.doneMs / 20 - 1 && c.step(0.1f) == Edge.NONE) frames++
+            assertEquals((TurnPause.PATIENT.doneMs / 20 - 1).toLong(), frames.toLong())
         }
     }
 

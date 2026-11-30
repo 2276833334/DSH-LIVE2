@@ -165,7 +165,7 @@ void main() {
     late VoiceJudgeAction nextAction;
 
     VoiceCallController makeController({
-      VoiceTuning tuning = const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+      VoiceTuning tuning = const VoiceTuning(fastSlowGate: true),
       bool failJudge = false,
     }) {
       audio = FakeAudio();
@@ -285,11 +285,13 @@ void main() {
       call.hangUp();
     });
 
-    test('Scheme B idle far-field guard: near-field skips judge; far-field invokes judge', () async {
+    test('远场防误触已拆：待机远场不再按距离拦截，近远都走正常流程', () async {
+      // Batch 1 §5.1：「待机远场防误触」彻底拆掉了。待机时开口，不管声音大小，
+      // 都不再因为「远」而被送去 Flash 裁判；只有声纹不确定与智能路由候选才进慢通道。
       final call = makeController();
       await call.start();
 
-      // Near-field idle: direct pass-through without calling judge.
+      // 近场待机：直通。
       cloud.text = '你好';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
@@ -302,26 +304,14 @@ void main() {
       outs.last.emit(const SpeechOutDone());
       await _pump();
 
-      // Far-field idle + IGNORE: dropped silently.
-      nextAction = VoiceJudgeAction.ignore;
-      cloud.text = '电视里在放新闻';
-      audio.emit(const SpeechStart(over: false));
-      audio.emit(Utterance(_toneWav(amplitude: 300), const Duration(milliseconds: 600)));
-      await _pump();
-      expect(judged.length, 1);
-      expect(judged.single.speaking, isFalse);
-      expect(judged.single.proximity, VoiceProximity.far);
-      expect(conversation.sent, ['你好']);
-      expect(call.phase, CallPhase.listening);
-
-      // Far-field idle + TALK: sent to conversation.
-      nextAction = VoiceJudgeAction.talk;
+      // 远场待机：也直通，不再被距离拦截。
       cloud.text = '帮我定个闹钟';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 300), const Duration(milliseconds: 600)));
       await _pump();
-      expect(judged.length, 2);
+      expect(judged, isEmpty, reason: '远场不再单独触发慢通道');
       expect(conversation.sent, ['你好', '帮我定个闹钟']);
+      expect(call.phase, isNot(CallPhase.listening));
       call.hangUp();
     });
 
@@ -433,7 +423,7 @@ void main() {
           return out;
         },
         choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
-        tuning: const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+        tuning: const VoiceTuning(fastSlowGate: true),
         turnJudge: (_) async => nextResult,
       );
       await call.start();
@@ -468,6 +458,11 @@ void main() {
       await _pump();
       expect(conversation.smartTasks.browserRequests.length, 1);
       expect(conversation.sent, ['帮我打开微信登录并转账']);
+      // 她开口了：下一句是新的一轮，不会被思考期合流（Batch 1 §5.4）。
+      conversation.reply('转账不行哦。', done: true);
+      outs.last.emit(const SpeechOutStarted());
+      outs.last.emit(const SpeechOutDone());
+      await _pump();
 
       // 3. Near-field smartRouteCandidate is never dropped by accidental IGNORE.
       nextResult = const VoiceJudgeResult(
@@ -493,15 +488,20 @@ void main() {
       final conversation = _SmartFakeConversation();
       final cloud = FakeCloud();
       final judgedContexts = <VoiceJudgeContext>[];
+      final outs = <FakeOut>[];
       List<CallLearningRecord>? learned;
 
       final call = VoiceCallController(
         audio: audio,
         conversation: conversation,
         recognizer: () async => cloud,
-        voice: () => FakeOut(),
+        voice: () {
+          final out = FakeOut();
+          outs.add(out);
+          return out;
+        },
         choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
-        tuning: const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+        tuning: const VoiceTuning(fastSlowGate: true),
         hotwordHintProvider: () => '已装App：学习通\n机主专词：无极电竞',
         dynamicHotwordsProvider: () => const ['学习通', '无极电竞'],
         onCallEndedLearn: (records) => learned = records,
@@ -519,6 +519,12 @@ void main() {
       cloud.text = '帮我导航到5G电竞';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      // 第一句的回答开始了：第二句才是独立的一轮（不被合流）。
+      conversation.reply('好的，已导航。', done: true);
+      outs.last.emit(const SpeechOutStarted());
+      outs.last.emit(const SpeechOutDone());
       await _pump();
 
       cloud.text = '去学习通看看';

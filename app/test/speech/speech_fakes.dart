@@ -180,14 +180,24 @@ class FakeCloud implements VoiceCloud {
   /// Answers once this completes, when set.
   Future<void>? wait;
 
+  /// One gate per recognition, in the order they arrive: a test that keeps two
+  /// recognitions in flight finishes them in the order it needs.
+  final gates = <Future<void>>[];
+
+  /// One answer per recognition, in the order they arrive; when it runs out,
+  /// [text] answers.
+  final texts = <String>[];
+
   @override
   int get maxSeconds => 118;
 
   @override
   Future<String> transcribe(Uint8List wav) async {
     heard.add(wav);
+    final queued = gates.isEmpty ? null : gates.removeAt(0);
+    if (queued != null) await queued;
     if (wait case final gate?) await gate;
     if (fail case final error?) throw error;
-    return text;
+    return texts.isEmpty ? text : texts.removeAt(0);
   }
 }

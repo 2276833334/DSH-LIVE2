@@ -245,7 +245,6 @@ class VoiceCallSession {
     _call.tuning = VoiceTuning(
       enabled: _isAndroid && saved.phase3Realtime,
       fastSlowGate: _isAndroid,
-      idleFarFieldGuard: _isAndroid && saved.idleFarFieldGuard,
       voiceprintGuard: _isAndroid && saved.voiceprintGuard,
     );
     final pcm = _container.read(streamingPcmCaptureProvider);

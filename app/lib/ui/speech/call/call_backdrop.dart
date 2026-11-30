@@ -215,9 +215,6 @@ class _BackdropChooserState extends ConsumerState<_BackdropChooser> {
   Future<void> _setAcousticCapture(bool on) =>
       ref.read(callSettingsProvider.notifier).edit((saved) => saved.copyWith(acousticCapture: on));
 
-  Future<void> _setIdleFarFieldGuard(bool on) =>
-      ref.read(callSettingsProvider.notifier).edit((saved) => saved.copyWith(idleFarFieldGuard: on));
-
   Future<void> _pick(CallSettings now) async {
     setState(() {
       _picking = true;
@@ -381,13 +378,6 @@ class _BackdropChooserState extends ConsumerState<_BackdropChooser> {
                     subtitle: _phase3Subtitle(context),
                     value: settings.phase3Realtime,
                     onChanged: (on) => unawaited(_setPhase3(on)),
-                  ),
-                  SettingsSwitchTile(
-                    key: const ValueKey('call-idle-far-field-guard'),
-                    title: _idleFarFieldTitle(context),
-                    subtitle: _idleFarFieldSubtitle(context),
-                    value: settings.idleFarFieldGuard,
-                    onChanged: (on) => unawaited(_setIdleFarFieldGuard(on)),
                   ),
                   SettingsTile(
                     key: const ValueKey('call-voiceprint'),
@@ -574,13 +564,6 @@ String _acousticCaptureTitle(BuildContext context) =>
 String _acousticCaptureSubtitle(BuildContext context) => Localizations.localeOf(context).languageCode == 'en'
     ? 'Save WAV & JSONL samples locally (next call)'
     : '本地保存通话音频与识别样本（下一通生效）';
-
-String _idleFarFieldTitle(BuildContext context) =>
-    Localizations.localeOf(context).languageCode == 'en' ? 'Idle far-field chatter guard' : '待机远场防误触';
-
-String _idleFarFieldSubtitle(BuildContext context) => Localizations.localeOf(context).languageCode == 'en'
-    ? 'Filter distant bystander speech while listening (next call)'
-    : '她闭嘴听着时，远处人声先判是否为闲聊（下一通生效）';
 
 String? _telemetryLine(BuildContext context, WidgetRef ref) {
   final session = ref.read(voiceCallSessionsProvider).current;

@@ -181,7 +181,7 @@ void main() {
           return out;
         },
         choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
-        tuning: const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true, voiceprintGuard: true),
+        tuning: const VoiceTuning(fastSlowGate: true, voiceprintGuard: true),
         speakerVerifier: (_, {speechDuration}) async => nextSpeakerResult,
         turnJudge: (ctx) async {
           judged.add(ctx);

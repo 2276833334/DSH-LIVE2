@@ -11,7 +11,12 @@ import '../deepseek_speech.dart';
 import 'voice_acoustics.dart';
 
 /// Slow-channel decision returned by DeepSeek for a transcribed utterance.
-enum VoiceJudgeAction { ignore, talk, hush, stop, cancelTask, taskProgress, browserTask }
+///
+/// [hangup] is the one action that ends the call: the person asked for the call
+/// to be hung up (挂断电话 / 帮我挂了 / 结束通话 / 先挂了拜拜), which is not the idle
+/// rest of [ignore]'s cousin 待机休眠 (先休息吧 / 没事了) and not an ordinary
+/// goodbye (明天见 — [talk]).
+enum VoiceJudgeAction { ignore, talk, hush, stop, cancelTask, taskProgress, browserTask, hangup }
 
 @immutable
 class VoiceJudgeTurn {
@@ -79,8 +84,10 @@ const _judgeSystemPrompt = '''你是语音通话的意图裁判与文字纠错�
 - TASK_PROGRESS：仅当存在运行中的后台手机任务时，询问任务进度。
 - CANCEL_TASK：仅当存在运行中的后台手机任务时，要求“算了不查了/别找了/停掉这个任务”。
 - HUSH：让助手别念了、安静（含同音误识别，如“别谅了”“别读了”“别练了”）。
-- STOP：让助手停下、等等、打住（含连读如“停停停”“先停一下”）。
-- IGNORE：仅用于明显对旁人说的闲聊、电视背景音、无意义附和（如“帮我递一下纸巾”“晚上吃啥”“嗯嗯”）。凡是打招呼或包含明确操控/播放/导航/查询指令的话，即使有错别字也绝不能判为 IGNORE。''';
+- STOP：让助手停下、等等、打住（含连读如“停停停”“先停一下”），也包含长句与指代说法（“你现在先别做了”“你先把播放停一下”“刚刚那个计划先停下”“这个方案我不认可你先停”）。
+- HANGUP：仅当用户明确要求挂断或结束本次通话（如“挂断电话”“帮我挂了”“结束通话”“先挂了拜拜”“挂了吧”）。注意区分：待机休眠（“先休息吧”“没事了”“先待机”“退下”）不是 HANGUP；普通闲聊告别（“明天见”“回头聊”“晚安”）也不是 HANGUP，按 TALK 处理。
+- IGNORE：仅用于明显对旁人说的闲聊、电视背景音、无意义附和（如“帮我递一下纸巾”“晚上吃啥”“嗯嗯”）。凡是打招呼或包含明确操控/播放/导航/查询指令的话，即使有错别字也绝不能判为 IGNORE。
+- 声纹参考（如果有）只作辅助：只要这句话包含明确指令、提问、打招呼，或承接最近几轮话题，就必须放行（TALK 或对应的 HUSH/STOP/CANCEL_TASK/TASK_PROGRESS/BROWSER_TASK）；只有当声纹偏低且内容明显是旁人生活闲聊、电视旁白时，才能判 IGNORE。''';
 
 String _clip(String text, int maxChars) {
   final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -123,6 +130,9 @@ String _clip(String text, int maxChars) {
 
 VoiceJudgeAction parseVoiceJudgeAction(String raw, {required bool hasActiveTask}) {
   final upper = raw.toUpperCase().trim();
+  // HANGUP first: the label carries no other label's name, and it is the one
+  // action a stray IGNORE-like word must never swallow — 挂了吧 ends the call.
+  if (upper.contains('HANGUP') || upper.contains('HANG_UP')) return VoiceJudgeAction.hangup;
   if (upper.contains('CANCEL_TASK')) {
     return hasActiveTask ? VoiceJudgeAction.cancelTask : VoiceJudgeAction.talk;
   }

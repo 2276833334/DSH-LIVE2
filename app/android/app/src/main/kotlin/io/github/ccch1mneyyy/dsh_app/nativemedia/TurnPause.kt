@@ -10,9 +10,9 @@ enum class TurnPause(
     val hangoverMs: Int,
 ) {
     /** As calls were before this was a choice. */
-    QUICK(200, 3000, 700),
-    NORMAL(600, 3500, 1000),
-    PATIENT(1200, 5000, 1600);
+    QUICK(200, 1200, 650),
+    NORMAL(600, 1600, 950),
+    PATIENT(1200, 2600, 1400);
 
     companion object {
         fun of(name: String?): TurnPause = entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: NORMAL
