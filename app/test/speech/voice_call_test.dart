@@ -2110,6 +2110,36 @@ void main() {
 
   // ── Batch 1 §5.3 / §5.4：语音指挥挂断、拼句缓冲、思考期补话合流 ──────────────
 
+  // ── 通话层：手机操控权限完全跟随 DSH Go 的设置 ──────────────────────────
+
+  group('手机操控权限跟随设置，语音侧不再写死硬拦截', () {
+    test('登录 / 付款 / 下载这类句子照常进浏览器任务分支，交手机操控把关', () async {
+      // 不带判官：这里验的是词层不再拦，不是纠错。
+      final rig = _MergeRig();
+      await rig.call.start();
+
+      // 这句里有「登录」与「下载」，以前在语音这一层会被直接打回普通聊天。
+      const said = '用浏览器查官网价格，顺便看看登录后的订单';
+      rig.cloud.text = said;
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      // 原话上屏、原话发出去：语音这一层没有因为「登录」把它打回。
+      expect(rig.call.heard, said);
+      expect(rig.conversation.sent.last, endsWith(said));
+      rig.call.hangUp();
+    });
+
+    test('明确否定词仍然不进任务：那是用户的明确意愿，不是权限问题', () async {
+      // 语音层只保留这一道：用户明说不要用浏览器时，就不当浏览器任务。
+      expect(isRefusedBrowserTaskText('别打开夸克'), isTrue);
+      expect(isRefusedBrowserTaskText('不要用浏览器'), isTrue);
+      expect(isRefusedBrowserTaskText('帮我登录后看订单'), isFalse);
+      expect(isRefusedBrowserTaskText('打开夸克下载营业时间表格'), isFalse);
+    });
+  });
+
   group('Batch 1 语音指挥挂断（HANGUP）', () {
     /// A call whose slow channel answers with [action].
     _HangupRig hangupRig({

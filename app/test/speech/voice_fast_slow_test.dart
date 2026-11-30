@@ -583,20 +583,36 @@ void main() {
       outs.last.emit(const SpeechOutDone());
       await _pump();
 
-      // 2. Refused security text is blocked from browser task even if judge says BROWSER_TASK.
+      // 2. 登录 / 付款这些不再在语音这一层被硬拦：判官说 BROWSER_TASK 就照办，
+      //    能不能做由「手机操控」的权限与确认规则当场判定。
       nextResult = const VoiceJudgeResult(
         action: VoiceJudgeAction.browserTask,
         source: 'test',
-        correctedText: '帮我打开微信登录并转账',
+        correctedText: '用浏览器查官网价格，顺便看看登录后的订单',
       );
-      cloud.text = '帮我打开微信登录并转账';
+      cloud.text = '用浏览器查官网价格，顺便看看登录后的订单';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
       await _pump();
-      expect(conversation.smartTasks.browserRequests.length, 1);
-      expect(conversation.sent, ['帮我打开微信登录并转账']);
-      // 她开口了：下一句是新的一轮，不会被思考期合流（Batch 1 §5.4）。
-      conversation.reply('转账不行哦。', done: true);
+      expect(conversation.smartTasks.browserRequests.length, 2, reason: '不再因为「登录」被打回普通聊天');
+      expect(conversation.smartTasks.browserRequests.last.app, isNull, reason: '没点名，用默认浏览器');
+      expect(conversation.sent, isEmpty);
+      outs.last.emit(const SpeechOutStarted());
+      outs.last.emit(const SpeechOutDone());
+      await _pump();
+
+      // 2b. 明确否定词仍然拦：用户说不要用浏览器，就不当浏览器任务。
+      nextResult = const VoiceJudgeResult(
+        action: VoiceJudgeAction.talk,
+        source: 'test',
+        correctedText: '别用夸克了',
+      );
+      cloud.text = '别用夸克了';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      expect(conversation.smartTasks.browserRequests.length, 2, reason: '否定词不会变成任务');
+      conversation.reply('好的。', done: true);
       outs.last.emit(const SpeechOutStarted());
       outs.last.emit(const SpeechOutDone());
       await _pump();
