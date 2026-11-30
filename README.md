@@ -1,4 +1,4 @@
-# DSH-LIVE2 (DSH Go)
+# DSH-LIVE2 
 
 > **DSH — DeepSeek Harness on your phone**  
 > 一款基于 Flutter 与 Android 原生（Kotlin / ONNX Runtime）构建的移动端 AI 语音通话与智能体客户端，集成端云协同双耳语音识别、离线声纹识别、活水热词自学习与安全意图路由。
