@@ -329,6 +329,12 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
     // 取消 asked for, the task's own end not in yet (browser_call_task.dart):
     // said while it waits for the phone's answer. An ended call keeps its own
     // line above, so the end is never hidden behind 正在取消.
+    // 待机（Batch 3 §7.2）：状态栏就该直接告诉人怎么叫醒。
+    if (_call.standby) {
+      final wake = ref.read(callSettingsProvider).wakeWords;
+      final first = wake.isEmpty ? '' : wake.first;
+      return (first.isEmpty ? '待机中' : '待机中 · 喊“$first”唤醒', true);
+    }
     if (_call.cancelling) return (l10n.speechCallCancelling, true);
     if (_call.muted && _call.phase != CallPhase.speaking && _call.phase != CallPhase.thinking) {
       return (l10n.speechCallMuted, false);
@@ -658,6 +664,26 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
                               onTap: ended ? null : _hangUp,
                             ),
                             distance: 34,
+                          ),
+                          _rise(
+                            0.52,
+                            CallKey(
+                              key: const ValueKey('call-standby'),
+                              icon: Icons.bedtime_outlined,
+                              label: _call.standby ? '唤醒' : '待机',
+                              on: _call.standby,
+                              blur: keyBlur,
+                              onTap: ended
+                                  ? null
+                                  : () {
+                                      if (_call.standby) {
+                                        _call.wakeUp(announce: true);
+                                      } else {
+                                        _call.enterStandby(announce: true);
+                                      }
+                                    },
+                            ),
+                            distance: 24,
                           ),
                           _rise(
                             0.56,

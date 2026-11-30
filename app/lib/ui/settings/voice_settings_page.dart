@@ -256,6 +256,34 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
               value: call.cue,
               onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(cue: on))),
             ),
+            // 待机与唤醒词（Batch 3 §7.3.2）：只在会话能待机的地方提供。
+            if (!ohos)
+              SettingsSegmentTile<int>(
+                key: const ValueKey('speech-call-auto-standby'),
+                title: '自动待机时长',
+                subtitle: '安静多久后她自己进待机（下一通生效）',
+                segments: [
+                  for (final seconds in CallSettings.autoStandbyChoices)
+                    PillSegment(seconds, seconds == 0 ? '关闭' : '$seconds 秒'),
+                ],
+                selected: call.autoStandbySeconds,
+                onChanged: (seconds) =>
+                    unawaited(calls.edit((saved) => saved.copyWith(autoStandbySeconds: seconds))),
+              ),
+            if (!ohos)
+              SettingsTile(
+                key: const ValueKey('speech-call-wake-words'),
+                title: '唤醒词管理',
+                value: Text(call.wakeWords.isEmpty ? '未设置' : call.wakeWords.join(' / ')),
+                onTap: () => unawaited(_editWakeWords(context, ref, call, calls)),
+              ),
+            if (!ohos)
+              SettingsTile(
+                key: const ValueKey('speech-call-wake-reply'),
+                title: '唤醒应答语',
+                value: Text(call.wakeReplyText),
+                onTap: () => unawaited(_editWakeReply(context, ref, call, calls)),
+              ),
             if (!ohos && !wordsForIos)
               SettingsTile(
                 key: const ValueKey('speech-call-voiceprint'),
@@ -801,5 +829,157 @@ class _Actions extends StatelessWidget {
       }
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 8, children: children);
     },
+  );
+}
+
+// ── 唤醒词编辑（Batch 3 §7.3.2）─────────────────────────
+
+/// 增删唤醒词。
+///
+/// 一个词一个 chip，点叉就删；输入框里打一个就加。存盘前先过
+/// [normalizeWakeWords]：去空白、去重、限数——这组词要拿去做前缀匹配。
+Future<void> _editWakeWords(
+  BuildContext context,
+  WidgetRef ref,
+  CallSettings call,
+  CallSettingsController calls,
+) async {
+  final input = TextEditingController();
+  var words = List<String>.of(call.wakeWords);
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    builder: (sheetContext) => StatefulBuilder(
+      builder: (sheetContext, setSheet) {
+        void commit(List<String> next) {
+          final cleaned = normalizeWakeWords(next);
+          // 一个不剩就当没改：没有唤醒词的待机是死待机。
+          if (cleaned.isEmpty) return;
+          setSheet(() => words = List<String>.of(cleaned));
+          unawaited(calls.edit((saved) => saved.copyWith(wakeWords: cleaned)));
+        }
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('唤醒词', style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 6),
+                Text(
+                  '待机时只有念这些词才会叫醒她；最多 ${CallSettings.maxWakeWords} 个。'
+                  '中文、英文、日文都可以。',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    for (final word in words)
+                      InputChip(
+                        key: ValueKey('wake-word-$word'),
+                        label: Text(word),
+                        onDeleted: words.length <= 1 ? null : () => commit([...words]..remove(word)),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('wake-word-input'),
+                        controller: input,
+                        decoration: const InputDecoration(hintText: '新增一个唤醒词，如「搭档」'),
+                        onSubmitted: (value) {
+                          commit([...words, value]);
+                          input.clear();
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      key: const ValueKey('wake-word-add'),
+                      onPressed: words.length >= CallSettings.maxWakeWords
+                          ? null
+                          : () {
+                              commit([...words, input.text]);
+                              input.clear();
+                            },
+                      child: const Text('添加'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () => Navigator.of(sheetContext).pop(),
+                    child: const Text('完成'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+/// 改被唤醒时说的那一句。
+Future<void> _editWakeReply(
+  BuildContext context,
+  WidgetRef ref,
+  CallSettings call,
+  CallSettingsController calls,
+) async {
+  final input = TextEditingController(text: call.wakeReplyText);
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    builder: (sheetContext) => SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(20, 16, 20, 20 + MediaQuery.viewInsetsOf(sheetContext).bottom),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('唤醒应答语', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            Text('只喊一声唤醒词时，她回这一句。', style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 12),
+            TextField(
+              key: const ValueKey('wake-reply-input'),
+              controller: input,
+              autofocus: true,
+              decoration: const InputDecoration(hintText: '在呢'),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(onPressed: () => Navigator.of(sheetContext).pop(), child: const Text('取消')),
+                const SizedBox(width: 8),
+                FilledButton(
+                  key: const ValueKey('wake-reply-save'),
+                  onPressed: () {
+                    final text = input.text.trim();
+                    if (text.isNotEmpty) {
+                      unawaited(calls.edit((saved) => saved.copyWith(wakeReplyText: text)));
+                    }
+                    Navigator.of(sheetContext).pop();
+                  },
+                  child: const Text('保存'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
   );
 }

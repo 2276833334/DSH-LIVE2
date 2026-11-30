@@ -206,7 +206,21 @@ class VoiceCallController extends ChangeNotifier {
     this.onCallEndedLearn,
     this.hangupGoodbye = '好的，先挂啦',
     this.hangupGoodbyeTimeout = const Duration(milliseconds: 2500),
+    this.onStandbyChanged,
+    this.wakeVerifier,
+    this.standbyAnnounce = '好的，有事叫我',
   });
+
+  /// 待机状态变了（Batch 3 §7.2）：Batch 4 用它暂停/恢复 198MB 小耳朵、
+  /// 切换 KWS 词集。默认 null = 没人关心。
+  final void Function(bool standby)? onStandbyChanged;
+
+  /// 待机态的声纹门卫（Batch 3 §7.3 第一步）：未通过就静默丢弃，
+  /// 不调 `cloud.transcribe`。不传时靠 [speakerVerifier]。
+  final Future<SpeakerMatchResult> Function(Uint8List wav, {Duration? speechDuration})? wakeVerifier;
+
+  /// 进待机时说的那句（可选播报）。
+  final String standbyAnnounce;
 
   /// 听到挂断口令后先说的那句告别（语音指挥挂断，Batch 1 §5.3）。
   final String hangupGoodbye;
@@ -433,6 +447,15 @@ class VoiceCallController extends ChangeNotifier {
   /// 窗口 [_mergeWindow] 内有效，过期的那半句接不上了就作废。
   final _pendingMergeParts = <String>[];
   DateTime? _pendingMergeAt;
+
+  /// 待机（Batch 3 §7.2）。
+  ///
+  /// 为什么不动 [CallPhase]：它的枚举值被数十个既有测试穷举，多一个值就要动
+  /// 所有 switch。待机是「听着但不接活」，是 listening 上的一个开关，不是另一个阶段。
+  bool _standby = false;
+  bool get standby => _standby;
+
+  Timer? _standbyTimer;
 
   /// 思考期补话合流（Batch 1 §5.4）：上一句刚发出去、她还没张嘴，补的这句
   /// 并进去重发；窗口 [_thinkingMergeWindow]，最多合流 [_thinkingMergeMax] 次。
@@ -737,6 +760,7 @@ class VoiceCallController extends ChangeNotifier {
         } else {
           _speaker = await audio.speaker(_speaker);
         }
+        // 刚接通默认已唤醒（Batch 3 §7.2）：安静到时间才自动进待机。
         _set(CallPhase.listening);
       case CallStart.permission:
         _end(CallEnd.permission);
@@ -752,6 +776,8 @@ class VoiceCallController extends ChangeNotifier {
         _micLevel = value;
         notifyListeners();
       case SpeechStart(:final over):
+        // 一开口就停表：待机倒计时只数安静。
+        _cancelStandbyTimer();
         // 这一句是不是在她还没张嘴的 thinking 期间开口的（补话合流用）。
         _beganWhileThinking = !over && _phase == CallPhase.thinking;
         _live = '';
@@ -854,6 +880,7 @@ class VoiceCallController extends ChangeNotifier {
     Duration duration, {
     Duration? speechDuration,
     String liveCaption = '',
+    String? knownText,
   }) async {
     final cloud = _cloud;
     if (cloud == null || _muted) return;
@@ -873,6 +900,8 @@ class VoiceCallController extends ChangeNotifier {
       }
       return;
     }
+    // 待机（Batch 3 §7.3）：这一句只能是唤醒词，走待机自己的流水线。
+    if (_standby) return _recognizeInStandby(wav, duration, speechDuration: speechDuration, liveCaption: liveCaption);
     final mine = ++_recognizing;
     _error = null;
     // 这一句开始时是不是还在 thinking（在 SpeechStart 那一刻记下的）：从 thinking 起步的
@@ -886,7 +915,8 @@ class VoiceCallController extends ChangeNotifier {
     String text;
     try {
       unawaited(const DiagnosticsChannel().recordVoiceStage('recognizing', backend: 'cloud'));
-      text = await cloud.transcribe(wav);
+      // 待机唤醒时已经认过了（只剥了一个前缀）：不再重认识一次。
+      text = knownText ?? await cloud.transcribe(wav);
       unawaited(const DiagnosticsChannel().recordVoiceStage('recognized', backend: 'cloud'));
     } catch (error) {
       unawaited(const DiagnosticsChannel().recordVoiceStage('failed', backend: 'cloud'));
@@ -937,6 +967,13 @@ class VoiceCallController extends ChangeNotifier {
     if (!stranger && _hasMeaningfulWords(text)) {
       _heard = text.trim();
       notifyListeners();
+    }
+    // 待机口令（Batch 3 §7.2）：「先休息吧 / 退下 / 没事了」——让她闭嘴听着，
+    // 但不结束通话。旁人说的不算（和急停同一道门）。
+    if (!stranger && !_over && asksStandby(text)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_asked');
+      enterStandby(announce: true);
+      return;
     }
     // 别念了 / 停止播报 while a reply is being read (or still on its way): only the
     // reading stops. Judged before [_cutIn], which would end the turn and send
@@ -1379,6 +1416,90 @@ class VoiceCallController extends ChangeNotifier {
     }
   }
 
+  /// 待机态收到一句（Batch 3 §7.3）。
+  ///
+  /// 铁桶防守，四步，一步不对就停下，不费流量：
+  /// 1. 本地声纹门卫（零网络）：未通过机主门槛 → 静默丢弃，**不调 transcribe / turnJudge**；
+  /// 2. 唤醒词核对：超长音频（>5 s）不识别；未命中任何唤醒词 → 保持待机；
+  /// 3. 只喊了唤醒词 → 唤醒并说一句「在呢」；
+  /// 4. 唤醒词 + 正文 → 唤醒后直接把正文走正常聊天流程，不用复述。
+  Future<void> _recognizeInStandby(
+    Uint8List wav,
+    Duration duration, {
+    Duration? speechDuration,
+    String liveCaption = '',
+  }) async {
+    final cloud = _cloud;
+    if (cloud == null || _muted || _phase == CallPhase.ended) return;
+    final activeDuration = speechDuration ?? duration;
+
+    // 第一步：本地声纹门卫。
+    final verify = wakeVerifier ?? speakerVerifier;
+    if (tuning.voiceprintGuard && verify != null) {
+      final match = await verify(wav, speechDuration: speechDuration).catchError(
+        (Object _) => SpeakerMatchResult.skipped,
+      );
+      if (_phase == CallPhase.ended) return;
+      // 明确不是机主：不识别、不判、不唤醒。
+      if (match.kind == SpeakerMatchKind.stranger) {
+        _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_voiceprint_reject', speakerMatch: match);
+        if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+        return;
+      }
+    }
+
+    // 第二步：超长的背景音不识别（录音是环录的，不能当成一句话）。
+    if (activeDuration > const Duration(seconds: 5)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_too_long');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+
+    // 第三步：认出它是什么。大耳朵没回来就靠小耳朵的实时字。
+    String text;
+    try {
+      text = await cloud.transcribe(wav);
+    } catch (_) {
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_asr_error');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+    if (_phase == CallPhase.ended || _muted) return;
+    if (!_hasMeaningfulWords(text) && _hasMeaningfulWords(liveCaption)) text = liveCaption.trim();
+    if (!_hasMeaningfulWords(text)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+
+    final hit = matchWakeWord(text, tuning.wakeWords);
+    if (hit == null) {
+      // 没叫她：机主在待机时跟旁人聊天不该把她叫醒。
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+
+    // 第四步：命中了。只喊了词：应一声就完事；带着正文：直接往下走。
+    final remainder = hit.remainder.trim();
+    if (remainder.isEmpty) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke');
+      wakeUp(announce: true);
+      return;
+    }
+    _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke_with_text');
+    wakeUp();
+    // 剩下的那句当成正常听到的一句走下去（不用用户复述）：
+    // 已经识别过了，不再让它重识别一次。
+    await _recognize(
+      wav,
+      duration,
+      speechDuration: speechDuration,
+      liveCaption: remainder,
+      knownText: remainder,
+    );
+  }
+
   /// 四期: whether [text] is the person taking the turn, or a sentence that only
   /// echoes what she is reading (a quoted request, an instruction to repeat her
   /// own words). Such a sentence carries her reply inside it — at least
@@ -1522,6 +1643,8 @@ class VoiceCallController extends ChangeNotifier {
 
   void _onTaskProgress(String text) {
     if (_phase == CallPhase.ended || text.trim().isEmpty) return;
+    // 任务在跑就不进待机；一停下来马上重新数。
+    _cancelStandbyTimer();
     if (!_replyDone || _out != null || _over || _phase == CallPhase.hearing) {
       // The state behind the one being read: the newer one replaces it.
       _pendingProgress = text;
@@ -2022,6 +2145,75 @@ class VoiceCallController extends ChangeNotifier {
     _drainTasks();
   }
 
+  // ── 待机（Batch 3 §7.2）───────────────────────────────
+
+  /// 进入待机：听着，但不接活。
+  ///
+  /// 谁调它：语音口令「先休息吧」、自动倒计时、界面上的手动按钮。
+  /// [announce] 为真时先说一句「好的，有事叫我」。
+  void enterStandby({bool announce = false}) {
+    if (_phase == CallPhase.ended || _standby) return;
+    _standby = true;
+    _cancelStandbyTimer();
+    unawaited(const DiagnosticsChannel().recordVoiceStage('standby_entered'));
+    if (announce) {
+      final line = standbyAnnounce.trim();
+      if (line.isNotEmpty && _out == null) {
+        _sayStandbyLine(line);
+      }
+    }
+    onStandbyChanged?.call(true);
+    notifyListeners();
+  }
+
+  /// 离开待机。[announce] 为真时说一句应答（默认「在呢」）。
+  void wakeUp({bool announce = false}) {
+    if (_phase == CallPhase.ended || !_standby) return;
+    _standby = false;
+    unawaited(const DiagnosticsChannel().recordVoiceStage('standby_left'));
+    if (announce) {
+      final line = tuning.wakeReplyText.trim();
+      if (line.isNotEmpty && _out == null) _sayStandbyLine(line);
+    }
+    onStandbyChanged?.call(false);
+    notifyListeners();
+  }
+
+  /// 待机里的一句短话：走和回复一样的朗读路径，但不进历史、不算一轮。
+  void _sayStandbyLine(String line) {
+    _stopVoice();
+    _voiced = false;
+    _unread = false;
+    _spoken = line.length;
+    _replyDone = true;
+    _reply = '';
+    _said = '';
+    final out = _out = _newVoice();
+    out.add(line);
+    out.finish();
+    _set(CallPhase.speaking);
+  }
+
+  /// 待机倒计时重置：一开口、一开始播报、一有任务就重新数。
+  void _restartStandbyCountdown() {
+    _cancelStandbyTimer();
+    // 读 tuning 本身，不读 active：待机不属于三期开关，
+    // 开关关着的时候待机也要照常生效。
+    final seconds = tuning.autoStandbySeconds;
+    if (seconds <= 0 || _standby || _phase == CallPhase.ended) return;
+    if (_phase != CallPhase.listening || _out != null || !_replyDone || _hasActiveTask) return;
+    _standbyTimer = Timer(Duration(seconds: seconds), () {
+      if (_disposed || _phase == CallPhase.ended) return;
+      if (_phase != CallPhase.listening || _out != null || !_replyDone || _hasActiveTask) return;
+      enterStandby();
+    });
+  }
+
+  void _cancelStandbyTimer() {
+    _standbyTimer?.cancel();
+    _standbyTimer = null;
+  }
+
   void hangUp() => _end(CallEnd.hungUp);
 
   /// 听到「挂断电话 / 帮我挂了 / 结束通话」: stop whatever is being read, say a short
@@ -2111,6 +2303,8 @@ class VoiceCallController extends ChangeNotifier {
     _ended = why;
     _overTimer?.cancel();
     _cueTimer?.cancel();
+    _cancelStandbyTimer();
+    _standby = false;
     _hangupTimer?.cancel();
     _hangupTimer = null;
     _hangingUp = false;
@@ -2140,6 +2334,13 @@ class VoiceCallController extends ChangeNotifier {
       unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
     }
     _phase = phase;
+    // 待机倒计时只在「安静听着」时走：一开口、一进 thinking 或 speaking
+    // 就停下来，回到 listening 重新数。
+    if (phase == CallPhase.listening) {
+      _restartStandbyCountdown();
+    } else {
+      _cancelStandbyTimer();
+    }
     if (!_disposed) notifyListeners();
   }
 

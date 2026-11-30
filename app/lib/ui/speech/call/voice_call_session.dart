@@ -96,6 +96,15 @@ class VoiceCallSession {
       speakerVerifier: _container.read(voiceSpeakerVerifierProvider),
       hotwordHintProvider: () => _container.read(hotwordDbProvider).database.slowGuardHint(),
       dynamicHotwordsProvider: () => _container.read(hotwordDbProvider).database.slowGuardTriggerTerms(),
+      // 待机时的声纹门卫（Batch 3 §7.3）：最小 350 ms，先比唤醒词样本。
+      wakeVerifier: (wav, {speechDuration}) => _container
+          .read(voiceprintProvider.notifier)
+          .verifyWakeWordWav(
+            wav,
+            speechDuration: speechDuration,
+            sensitivity: _container.read(callSettingsProvider).voiceprintSensitivity,
+          ),
+      onStandbyChanged: _standbyChanged,
       onCallEndedLearn: (records) {
         if (!_disposed) unawaited(_container.read(hotwordDbProvider.notifier).learnFromRecords(records));
       },
@@ -246,6 +255,10 @@ class VoiceCallSession {
       enabled: _isAndroid && saved.phase3Realtime,
       fastSlowGate: _isAndroid,
       voiceprintGuard: _isAndroid && saved.voiceprintGuard,
+      // 待机与唤醒（Batch 3 §7.1）：三项设置随通话开始注入。
+      wakeWords: saved.wakeWords,
+      wakeReplyText: saved.wakeReplyText,
+      autoStandbySeconds: saved.autoStandbySeconds,
     );
     final pcm = _container.read(streamingPcmCaptureProvider);
     final asr = _container.read(streamingAsrProvider);
@@ -340,6 +353,14 @@ class VoiceCallSession {
       unawaited(warm ? _speaker.ready(next) : _speaker.warmPhone());
     }
     _voice = next;
+  }
+
+  /// 待机状态变了：待机时小耳朵不再吞 CPU，唤醒瞬间马上回来。
+  ///
+  /// Batch 4 会在这里同时切换 KWS 词集（待机 → 唤醒词；唤醒 → 急停词）。
+  void _standbyChanged(bool standby) {
+    if (_disposed) return;
+    _live?.setPaused(standby);
   }
 
   void _changed() {
