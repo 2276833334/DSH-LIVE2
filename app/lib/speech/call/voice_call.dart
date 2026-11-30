@@ -60,6 +60,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../diagnostics/diagnostics_channel.dart';
 import '../../voice/speaker_voiceprint.dart';
+import '../../voice/streaming_kws.dart' show readingCarriesKeyword;
 import '../../voice/voice_hotword_learner.dart';
 import '../speech_audio.dart';
 import '../speech_out.dart';
@@ -209,7 +210,12 @@ class VoiceCallController extends ChangeNotifier {
     this.onStandbyChanged,
     this.wakeVerifier,
     this.standbyAnnounce = '好的，有事叫我',
+    this.bargeInVerifier,
   });
+
+  /// 播报中急停的 50 ms 声纹验真（Batch 4 §8.3 第二关）。
+  /// 入参是 KWS 吐出的那一段 16 kHz Float32 PCM。
+  final Future<SpeakerMatchResult> Function(Float32List pcm)? bargeInVerifier;
 
   /// 待机状态变了（Batch 3 §7.2）：Batch 4 用它暂停/恢复 198MB 小耳朵、
   /// 切换 KWS 词集。默认 null = 没人关心。
@@ -1498,6 +1504,66 @@ class VoiceCallController extends ChangeNotifier {
       liveCaption: remainder,
       knownText: remainder,
     );
+  }
+
+  // ── KWS 快通道（Batch 4 §8.3）────────────────────────────
+  //
+  // 两条入口，一条是待机唤醒，一条是播报中急停。两条都要先过台词冲突盾
+  // 与 50 ms 声纹两道关，过了才真动手。
+
+  /// 待机时 KWS 命中唤醒词（Batch 4 §8.3.2）。
+  ///
+  /// [pcm] 是命中时的 1 秒环形缓冲：先拿它跑 ~50 ms 的本地验真。
+  /// 通过就立即唤醒（只喊了词的情形先应一声）；没通过就当没听见。
+  Future<void> kwsWakeWord(Float32List pcm) async {
+    if (_phase == CallPhase.ended || !_standby) return;
+    final verify = bargeInVerifier;
+    if (tuning.voiceprintGuard && verify != null) {
+      final match = await verify(pcm).catchError((Object _) => SpeakerMatchResult.skipped);
+      if (_phase == CallPhase.ended) return;
+      if (match.kind == SpeakerMatchKind.stranger) {
+        unawaited(const DiagnosticsChannel().recordVoiceStage('kws_wake_rejected'));
+        return;
+      }
+    }
+    if (!_standby) return;
+    unawaited(const DiagnosticsChannel().recordVoiceStage('kws_wake'));
+    wakeUp(announce: true);
+  }
+
+  /// 播报中 KWS 命中急停词（Batch 4 §8.3.3）。
+  ///
+  /// 第一关：台词冲突盾——AI 正在念的那段里就有这个词，就不硬停，
+  /// 交回小耳朵与慢通道。第二关：50 ms 本地声纹，明显不是机主就不停。
+  Future<void> kwsBargeIn({required String keyword, required Float32List pcm}) async {
+    if (_phase == CallPhase.ended) return;
+    if (_out == null && !_over) return;
+
+    // 第一关：台词冲突盾。
+    final reading = readingText(_reply, _said);
+    if (readingCarriesKeyword(reading, keyword)) {
+      unawaited(const DiagnosticsChannel().recordVoiceStage('kws_bargein_echo'));
+      return;
+    }
+
+    // 第二关：本地声纹。
+    final verify = bargeInVerifier;
+    if (tuning.voiceprintGuard && verify != null) {
+      final match = await verify(pcm).catchError((Object _) => SpeakerMatchResult.skipped);
+      if (_phase == CallPhase.ended) return;
+      if (match.kind == SpeakerMatchKind.stranger) {
+        unawaited(const DiagnosticsChannel().recordVoiceStage('kws_bargein_rejected'));
+        return;
+      }
+    }
+    if (_phase == CallPhase.ended) return;
+    unawaited(const DiagnosticsChannel().recordVoiceStage('kws_bargein'));
+    if (stopReading(keyword, tuning: tuning)) {
+      _hushReading();
+      return;
+    }
+    _heldByFastStop = true;
+    _stopForWords();
   }
 
   /// 四期: whether [text] is the person taking the turn, or a sentence that only

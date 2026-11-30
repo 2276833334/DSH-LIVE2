@@ -15,6 +15,7 @@ import '../../state/voice_settings.dart';
 import '../../state/voice_state.dart';
 import '../../state/voiceprint_state.dart';
 import '../../state/hotword_db_state.dart';
+import '../../state/kws_state.dart';
 import '../common/app_dialog.dart';
 import '../companion/companion_voice_page.dart';
 import '../providers/provider_widgets.dart';
@@ -25,6 +26,16 @@ import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'settings_widgets.dart';
+
+/// KWS 模型的一行状态文案。
+String kwsPhaseLabel(KwsState state) => switch (state.phase) {
+  KwsPhase.loading => '检查中…',
+  KwsPhase.notInstalled => '未下载',
+  KwsPhase.downloading =>
+    '下载中 ${((state.doneBytes / (state.totalBytes == 0 ? 1 : state.totalBytes)) * 100).clamp(0, 100).toStringAsFixed(0)}%',
+  KwsPhase.ready => '已就绪（纯本地离线）',
+  KwsPhase.failed => '下载失败',
+};
 
 String voiceModeLabel(L10n l10n, VoiceMode mode) => switch (mode) {
   VoiceMode.auto => l10n.voiceModeAuto,
@@ -297,6 +308,41 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
                 ),
                 onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const VoiceprintPage())),
               ),
+            // 本地极速唤醒/急停模型（Batch 4 §8.4.2）。
+            if (ref.watch(operatingSystemProvider) == 'android') ...[
+              const SettingsTile(
+                key: ValueKey('kws-title'),
+                title: '本地极速唤醒 / 急停模型（约 5.2 MB）',
+                subtitle: '纯本地运行：待机秒醒与播报中急停都走它，不上传任何音频',
+              ),
+              SettingsTile(
+                key: const ValueKey('kws-status'),
+                title: '模型状态',
+                value: Text(kwsPhaseLabel(ref.watch(kwsProvider))),
+                subtitle: ref.watch(kwsProvider).error,
+              ),
+              if (ref.watch(kwsProvider).phase == KwsPhase.notInstalled ||
+                  ref.watch(kwsProvider).phase == KwsPhase.failed)
+                SettingsTile(
+                  key: const ValueKey('kws-download'),
+                  title: ref.watch(kwsProvider).phase == KwsPhase.failed
+                      ? '重试下载（约 5.2 MB）'
+                      : '下载模型（约 5.2 MB）',
+                  onTap: () => unawaited(ref.read(kwsProvider.notifier).download()),
+                ),
+              if (ref.watch(kwsProvider).phase == KwsPhase.downloading)
+                SettingsTile(
+                  key: const ValueKey('kws-cancel'),
+                  title: '取消下载',
+                  onTap: () => ref.read(kwsProvider.notifier).cancel(),
+                ),
+              if (ref.watch(kwsProvider).phase == KwsPhase.ready)
+                SettingsTile(
+                  key: const ValueKey('kws-delete'),
+                  title: '删除本地模型',
+                  onTap: () => unawaited(ref.read(kwsProvider.notifier).remove()),
+                ),
+            ],
             if (ref.watch(operatingSystemProvider) == 'android')
               SettingsTile(
                 key: const ValueKey('voice-hotwords-tile'),

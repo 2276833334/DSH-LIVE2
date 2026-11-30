@@ -19,6 +19,7 @@ import '../../../companion/companion_state.dart';
 import '../../../l10n/l10n.dart';
 import '../../../speech/speech_audio.dart';
 import '../../../speech/speech_settings.dart';
+import '../../../state/kws_state.dart';
 import '../../../state/android_features.dart' show operatingSystemProvider;
 import '../../../state/voice_settings.dart';
 import '../../../state/voiceprint_state.dart';
@@ -574,7 +575,9 @@ String? _telemetryLine(BuildContext context, WidgetRef ref) {
   final live = call.liveCaptionsAvailable ? 'ready' : 'off';
   final dual = call.tuning.fastSlowGate ? 'on' : 'off';
   final vp = call.tuning.voiceprintGuard ? 'on' : 'off';
-  return 'AEC: $aec · Gate: $gate · Live ASR: $live · Dual: $dual · VP: $vp';
+  // 本地 KWS（Batch 4 §8.4.2）：没下模型就叫 off，下了就叫 ready。
+  final kws = ref.watch(kwsProvider).installed ? 'ready' : 'off';
+  return 'AEC: $aec · Gate: $gate · Live ASR: $live · Dual: $dual · VP: $vp · KWS: $kws';
 }
 
 /// 快 / 适中 / 耐心, for 停顿多久算说完 here and in the settings.
