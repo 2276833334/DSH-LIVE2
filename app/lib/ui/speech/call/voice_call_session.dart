@@ -114,6 +114,10 @@ class VoiceCallSession {
       bargeInVerifier: (pcm) => _container
           .read(voiceprintProvider.notifier)
           .verifyBargeInPcm(pcm, sensitivity: _container.read(callSettingsProvider).voiceprintSensitivity),
+      // 待机唤醒的声纹：比的是唤醒词样本，不是日常短话样本（见 VoiceCallController.wakeWordVerifier）。
+      wakeWordVerifier: (pcm) => _container
+          .read(voiceprintProvider.notifier)
+          .verifyWakeWordPcm(pcm, sensitivity: _container.read(callSettingsProvider).voiceprintSensitivity),
       onCallEndedLearn: (records) {
         if (!_disposed) unawaited(_container.read(hotwordDbProvider.notifier).learnFromRecords(records));
       },
@@ -378,7 +382,7 @@ class VoiceCallSession {
     // 待机：198MB 小耳朵不再吃帧，KWS 只听唤醒词；
     // 唤醒：小耳朵立即回来，KWS 改听急停词。
     _live?.setPaused(standby);
-    _kws?.setMode(standby ? KwsMode.standby : KwsMode.bargeIn);
+    unawaited(_kws?.setMode(standby ? KwsMode.standby : KwsMode.bargeIn) ?? Future<void>.value());
   }
 
   /// 起 KWS（Batch 4 §8.3 / §8.4）。
@@ -415,7 +419,12 @@ class VoiceCallSession {
       return;
     }
     _kws = kws;
-    kws.setMode(_call.standby ? KwsMode.standby : KwsMode.bargeIn);
+    // 两套词告知它：命中后要按当前模式核对归属。
+    kws.setWordSets(
+      wakeWords: _call.tuning.wakeWords,
+      stopWords: stopKeywords.map((keyword) => keyword.text),
+    );
+    unawaited(kws.setMode(_call.standby ? KwsMode.standby : KwsMode.bargeIn));
     // 与 LiveWords 共享同一条帧流：绝不开第二个录音机。
     _kwsFrames = kws.attach(_container.read(streamingPcmCaptureProvider).frames);
     unawaited(const DiagnosticsChannel().recordVoiceStage('kws_ready'));

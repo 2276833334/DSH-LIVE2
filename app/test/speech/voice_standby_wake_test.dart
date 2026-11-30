@@ -4,6 +4,7 @@ import 'package:dsh_app/speech/call/turn_words.dart';
 import 'package:dsh_app/speech/call/voice_call.dart';
 import 'package:dsh_app/speech/call/voice_tuning.dart';
 import 'package:dsh_app/speech/speech_audio.dart';
+import 'package:dsh_app/speech/speech_out.dart';
 import 'package:dsh_app/speech/speech_settings.dart';
 import 'package:dsh_app/voice/speaker_voiceprint.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -42,6 +43,8 @@ class _StandbyRig {
       ),
       speakerVerifier: (_, {speechDuration}) async => this.speaker,
       wakeVerifier: (_, {speechDuration}) async => this.speaker,
+      wakeWordVerifier: (_) async => kwsWake,
+      bargeInVerifier: (_) async => kwsBargeIn,
       onStandbyChanged: (value) => standbyChanges.add(value),
     );
   }
@@ -53,6 +56,21 @@ class _StandbyRig {
   final standbyChanges = <bool>[];
   late final VoiceCallController call;
   late SpeakerMatchResult speaker;
+
+  /// 待机 KWS 命中时的声纹结果（默认机主）。
+  SpeakerMatchResult kwsWake = const SpeakerMatchResult(
+    kind: SpeakerMatchKind.owner,
+    score: 0.7,
+    reason: 'owner',
+  );
+
+  /// 播报中 KWS 急停时的声纹结果（默认机主）。
+  SpeakerMatchResult kwsBargeIn = const SpeakerMatchResult(
+    kind: SpeakerMatchKind.owner,
+    score: 0.7,
+    reason: 'owner',
+  );
+
   late List<String> transcripts;
 
   static final wav = Uint8List(44 + 32000);
@@ -278,6 +296,124 @@ void main() {
       expect(rig.call.standby, isFalse);
       expect(rig.conversation.sent, ['查一下明天天气'], reason: '唤醒词要剥掉，正文直接下发');
       expect(rig.call.heard, '查一下明天天气');
+      rig.call.hangUp();
+    });
+
+    test('KWS 急停：正在播报但没走过 SpeechStart 也能真停（n号 2）', () async {
+      // 这是修的那条硬伤：_stopForWords 第一句是 `if (!_over) return;`，
+      // KWS 命中时往往没有一次 SpeechStart，_over 还是 false，急停什么也没停。
+      final rig = _StandbyRig(autoStandbySeconds: 0);
+      await rig.call.start();
+      await rig.say('讲个故事');
+      rig.conversation.reply('从前有座山，山里有座庙。', done: false);
+      await pumpEventQueue();
+      rig.outs.last.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+      expect(rig.call.phase, CallPhase.speaking);
+      expect(rig.outs.last.stopped, isFalse);
+
+      // 直接投一次 KWS 急停（模拟它自己开了一轮，_over 从未被置上）。
+      await rig.call.kwsBargeIn(keyword: '停一下', pcm: Float32List(16000));
+      expect(rig.outs.last.stopped, isTrue, reason: 'KWS 急停必须真的停掉播报');
+      expect(rig.call.phase, CallPhase.hearing);
+      rig.call.hangUp();
+    });
+
+    test('KWS 急停：正在念的内容里就有这个词时不硬停（台词冲突盾）', () async {
+      // 她自己念了一句「等一下」：命中概率上是外放回来的回声，不能因此把自己叫停。
+      final rig = _StandbyRig(autoStandbySeconds: 0);
+      await rig.call.start();
+      await rig.say('讲个故事');
+      rig.conversation.reply('你先等一下，我马上就说完。', done: false);
+      await pumpEventQueue();
+      rig.outs.last.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+
+      await rig.call.kwsBargeIn(keyword: '等一下', pcm: Float32List(16000));
+      expect(rig.outs.last.stopped, isFalse, reason: '读到自己的话不算回声');
+      expect(rig.call.phase, CallPhase.speaking);
+      rig.call.hangUp();
+    });
+
+    test('KWS 急停：念的内容不含这个词就真停（对照）', () async {
+      final rig = _StandbyRig(autoStandbySeconds: 0);
+      await rig.call.start();
+      await rig.say('讲个故事');
+      rig.conversation.reply('从前有座山，山里有座庙。', done: false);
+      await pumpEventQueue();
+      rig.outs.last.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+
+      await rig.call.kwsBargeIn(keyword: '等一下', pcm: Float32List(16000));
+      expect(rig.outs.last.stopped, isTrue);
+      rig.call.hangUp();
+    });
+
+    test('KWS 急停：旁人的急停被 50ms 声纹拦下（n号 4）', () async {
+      // 声纹锁开着才会验；不开就是谁喊都算。
+      final rig = _StandbyRig(autoStandbySeconds: 0, voiceprintGuard: true);
+      rig.kwsBargeIn = const SpeakerMatchResult(
+        kind: SpeakerMatchKind.stranger,
+        score: 0.12,
+        reason: 'stranger',
+      );
+      await rig.call.start();
+      await rig.say('讲个故事');
+      rig.conversation.reply('从前有座山。', done: false);
+      await pumpEventQueue();
+      rig.outs.last.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+
+      await rig.call.kwsBargeIn(keyword: '停一下', pcm: Float32List(16000));
+      expect(rig.outs.last.stopped, isFalse, reason: '旁人喊停不算');
+      expect(rig.call.phase, CallPhase.speaking);
+      rig.call.hangUp();
+    });
+
+    test('KWS 唤醒：声纹必须是 owner，uncertain 也不唤醒（n号 4）', () async {
+      final rig = _StandbyRig(autoStandbySeconds: 0, voiceprintGuard: true);
+      rig.kwsWake = const SpeakerMatchResult(
+        kind: SpeakerMatchKind.uncertain,
+        score: 0.42,
+        reason: 'uncertain',
+      );
+      await rig.call.start();
+      rig.call.enterStandby();
+
+      await rig.call.kwsWakeWord(Float32List(16000));
+      expect(rig.call.standby, isTrue, reason: '不确定就不唤醒');
+      rig.call.hangUp();
+    });
+
+    test('KWS 唤醒：owner 通过并应答（n号 4）', () async {
+      final rig = _StandbyRig(autoStandbySeconds: 0);
+      await rig.call.start();
+      rig.call.enterStandby();
+
+      await rig.call.kwsWakeWord(Float32List(16000));
+      // 应答延迟一小会儿，给连说留出取消的窗口。
+      await Future<void>.delayed(const Duration(milliseconds: 1000));
+      expect(rig.call.standby, isFalse);
+      expect(rig.outs.last.added, ['在呢']);
+      rig.call.hangUp();
+    });
+
+    test('KWS 唤醒后立刻连说：不抢播「在呢」，正文直接下发（n号 4）', () async {
+      final rig = _StandbyRig(autoStandbySeconds: 0);
+      await rig.call.start();
+      rig.call.enterStandby();
+
+      await rig.call.kwsWakeWord(Float32List(16000));
+      // 应答还没到时间，正文就来了。
+      rig.audio.emit(const SpeechStart(over: false));
+      await rig.say('搭档，帮我查一下明天天气');
+
+      expect(rig.call.standby, isFalse);
+      expect(rig.conversation.sent, ['帮我查一下明天天气'], reason: '正文要直接下发');
+      // 等到应答窗口过去，也不该再冒出一句「在呢」。
+      await Future<void>.delayed(const Duration(milliseconds: 1000));
+      final said = rig.outs.expand((out) => out.added).toList();
+      expect(said, isNot(contains('在呢')), reason: '说了正文就不抢应答');
       rig.call.hangUp();
     });
 

@@ -10,6 +10,7 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
@@ -116,7 +117,8 @@ bool readingCarriesKeyword(String reading, String keyword, {int radius = 30}) {
 
 /// \u5bbd\u4e00\u70b9\u7684\u5339\u914d\uff1a\u5ff5\u51fa\u6765\u7684\u8bcd\u4e0e\u8bfb\u5230\u7684\u6587\u5b57\u5dee\u4e00\u4e2a\u5b57\uff08\u540c\u97f3\u8bef\u8bc6\u522b\uff09\u4e5f\u7b97\u78b0\u8bcd\u3002
 bool _nearMiss(String reading, String word) {
-  if (word.length < 2) return false;
+  // 2 字词只做精确匹配：容错 1 字等于容错一半，「下面」会撞上「等下」。
+  if (word.length < 3) return false;
   for (var i = 0; i + word.length <= reading.length; i++) {
     final window = reading.substring(i, i + word.length);
     if (window == word) return true;
@@ -134,191 +136,374 @@ bool _nearMiss(String reading, String word) {
 ///
 /// \u4e3a\u4ec0\u4e48\u8981 Isolate\uff1a`decode` \u662f\u540c\u6b65\u7684\u91cd\u7b97\uff0c\u653e\u5728\u4e3b Isolate \u91cc\u4f1a\u5361\u4f4f
 /// \u901a\u8bdd\u754c\u9762\u4e0e\u5c0f\u8033\u6735\u3002\u5b83\u53ea\u63a5 Float32 \u6570\u636e\u5757\uff0c\u4e0d\u78b0\u5f55\u97f3\u3001\u4e0d\u78b0\u754c\u9762\u3002
+/// 后台 Isolate 跑 KeywordSpotter 的句柄。
+///
+/// 为什么必须搬出去：`spotter.decode()` 是**同步**的 ONNX 推理。放在主 Isolate 里，
+/// 每一帧都要等它算完才轮到 UI 与那 198MB 小耳朵，通话直接掉帧。
+/// 这里与 `SpeakerEmbeddingWorker` 同一套模式：常驻一个 Isolate，主线程只投帧、收结果。
+class KwsWorker {
+  KwsWorker();
+
+  Isolate? _isolate;
+  SendPort? _sendPort;
+  ReceivePort? _receive;
+
+  /// 一次只有一个在途请求：帧是顺序的，乱序没有意义。
+  Completer<_KwsCommandResult>? _pending;
+  final _tail = <Future<void>>[];
+
+  /// 命中回调（在主 Isolate 上被调）。
+  void Function(String keyword, Float32List pcm)? onHit;
+
+  /// 起来：spawn + 载入模型。false 表示这台机器上用不了（没模型 / 载入失败），
+  /// 之后一切调用都是空操作。
+  Future<bool> start({required String modelDir, required String keywordsFile}) async {
+    if (_sendPort != null) return true;
+    final receive = _receive = ReceivePort();
+    final ready = Completer<SendPort?>();
+    receive.listen((message) {
+      if (message is SendPort) {
+        if (!ready.isCompleted) ready.complete(message);
+        return;
+      }
+      if (message is Map && message['type'] == 'hit') {
+        final keyword = message['keyword'] as String? ?? '';
+        final samples = message['pcm'] as TransferableTypedData?;
+        if (keyword.isEmpty) return;
+        final pcm = samples == null
+            ? Float32List(0)
+            : _float32Of(samples.materialize().asByteData());
+        onHit?.call(keyword, pcm);
+        return;
+      }
+      final pending = _pending;
+      _pending = null;
+      if (pending != null && !pending.isCompleted) {
+        pending.complete(
+          _KwsCommandResult(ok: message is Map && message['ok'] == true, detail: '$message'),
+        );
+      }
+    });
+    _isolate = await Isolate.spawn(
+      _kwsWorkerMain,
+      _KwsWorkerArgs(receive.sendPort, modelDir, keywordsFile),
+      onError: receive.sendPort,
+      onExit: receive.sendPort,
+    );
+    final port = await ready.future.timeout(const Duration(seconds: 8), onTimeout: () => null);
+    if (port == null) {
+      await stop();
+      return false;
+    }
+    _sendPort = port;
+    return true;
+  }
+
+  static Float32List _float32Of(ByteData data) {
+    final out = Float32List(data.lengthInBytes ~/ 4);
+    for (var i = 0; i < out.length; i++) {
+      out[i] = data.getFloat32(i * 4, Endian.little);
+    }
+    return out;
+  }
+
+  /// 换模式 / 换词表：后台重建一次 stream。
+  Future<bool> configure({required bool standby, required int ringSamples}) =>
+      _command({'type': 'configure', 'standby': standby, 'ring': ringSamples});
+
+  /// 投一帧 16 kHz Float32 PCM，等它算完。
+  Future<bool> feed(Float32List samples) =>
+      _command({'type': 'feed', 'pcm': TransferableTypedData.fromList([samples])});
+
+  /// 清空环形缓冲。
+  Future<bool> reset() => _command({'type': 'reset'});
+
+  Future<bool> _command(Map<String, Object?> message) async {
+    final port = _sendPort;
+    if (port == null) return false;
+    // 串行化：投帧必须排队，否则后台收到的是乱序帧。
+    final previous = _tail.isEmpty ? null : _tail.last;
+    final completer = Completer<_KwsCommandResult>();
+    final future = completer.future;
+    _tail.add(future.then((_) {}, onError: (Object _, StackTrace _) {}));
+    if (_tail.length > 32) _tail.removeAt(0);
+    if (previous != null) {
+      // 上一帧没算完就等一等：帧丢了比乱序好（KWS 对丢帧不敏感）。
+      await previous;
+    }
+    if (_sendPort == null) return false;
+    _pending = completer;
+    _sendPort!.send(message);
+    final result = await future.timeout(
+      const Duration(milliseconds: 600),
+      onTimeout: () => const _KwsCommandResult(ok: false, detail: 'timeout'),
+    );
+    return result.ok;
+  }
+
+  Future<void> stop() async {
+    final port = _sendPort;
+    _sendPort = null;
+    if (port != null) {
+      try {
+        port.send({'type': 'close'});
+      } catch (_) {}
+    }
+    _pending = null;
+    _receive?.close();
+    _receive = null;
+    _isolate?.kill(priority: Isolate.immediate);
+    _isolate = null;
+  }
+
+  bool get running => _sendPort != null;
+}
+
+class _KwsCommandResult {
+  const _KwsCommandResult({required this.ok, this.detail});
+  final bool ok;
+  final String? detail;
+}
+
+class _KwsWorkerArgs {
+  const _KwsWorkerArgs(this.reply, this.modelDir, this.keywordsFile);
+  final SendPort reply;
+  final String modelDir;
+  final String keywordsFile;
+}
+
+/// 后台 Isolate 本体：载模型、建 stream、投帧、报命中。
+Future<void> _kwsWorkerMain(_KwsWorkerArgs args) async {
+  final commands = ReceivePort();
+  sherpa.KeywordSpotter? spotter;
+  sherpa.OnlineStream? stream;
+  var ring = Float32List(kwsRingSamples);
+  var ringWritten = 0;
+  var ringSize = 0;
+
+  Float32List snapshot() {
+    final out = Float32List(ringSize);
+    for (var i = 0; i < ringSize; i++) {
+      var at = ringWritten - ringSize + i;
+      while (at < 0) {
+        at += ring.length;
+      }
+      out[i] = ring[at];
+    }
+    return out;
+  }
+
+  bool open() {
+    try {
+      sherpa.initBindings();
+      spotter = sherpa.KeywordSpotter(
+        sherpa.KeywordSpotterConfig(
+          model: sherpa.OnlineModelConfig(
+            transducer: sherpa.OnlineTransducerModelConfig(
+              encoder: '${args.modelDir}/encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx',
+              decoder: '${args.modelDir}/decoder-epoch-13-avg-2-chunk-16-left-64.onnx',
+              joiner: '${args.modelDir}/joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx',
+            ),
+            tokens: '${args.modelDir}/tokens.txt',
+            numThreads: 1,
+            provider: 'cpu',
+            debug: false,
+          ),
+          keywordsFile: args.keywordsFile,
+        ),
+      );
+      stream = spotter!.createStream();
+      return true;
+    } catch (_) {
+      spotter?.free();
+      spotter = null;
+      stream = null;
+      return false;
+    }
+  }
+
+  bool ready = open();
+  args.reply.send(ready ? commands.sendPort : null);
+
+  await for (final message in commands) {
+    if (message is! Map) continue;
+    switch (message['type']) {
+      case 'close':
+        commands.close();
+      case 'reset':
+        ring = Float32List(kwsRingSamples);
+        ringWritten = 0;
+        ringSize = 0;
+        args.reply.send({'ok': true});
+      case 'configure':
+        // 换模式 = 重建 stream：词表在 keywords.txt 里，模式只决定收哪一边。
+        if (!ready) {
+          args.reply.send({'ok': false});
+          break;
+        }
+        try {
+          stream?.free();
+          stream = spotter!.createStream();
+          ring = Float32List(kwsRingSamples);
+          ringWritten = 0;
+          ringSize = 0;
+          args.reply.send({'ok': true});
+        } catch (_) {
+          ready = false;
+          args.reply.send({'ok': false});
+        }
+      case 'feed':
+        if (!ready || spotter == null || stream == null) {
+          args.reply.send({'ok': false});
+          break;
+        }
+        final transfer = message['pcm'];
+        if (transfer is! TransferableTypedData) {
+          args.reply.send({'ok': false});
+          break;
+        }
+        final data = transfer.materialize().asByteData();
+        final samples = Float32List(data.lengthInBytes ~/ 4);
+        for (var i = 0; i < samples.length; i++) {
+          samples[i] = data.getFloat32(i * 4, Endian.little);
+        }
+        try {
+          for (final sample in samples) {
+            ring[ringWritten] = sample;
+            ringWritten = (ringWritten + 1) % ring.length;
+            if (ringSize < ring.length) ringSize++;
+          }
+          stream!.acceptWaveform(samples: samples, sampleRate: kwsSampleRate);
+          while (spotter!.isReady(stream!)) {
+            spotter!.decode(stream!);
+          }
+          final keyword = spotter!.getResult(stream!).keyword;
+          if (keyword.isNotEmpty) {
+            spotter!.reset(stream!);
+            args.reply.send({
+              'type': 'hit',
+              'keyword': keyword,
+              'pcm': TransferableTypedData.fromList([snapshot()]),
+            });
+          }
+          args.reply.send({'ok': true});
+        } catch (_) {
+          try {
+            stream?.free();
+            stream = spotter!.createStream();
+          } catch (_) {
+            ready = false;
+          }
+          args.reply.send({'ok': false});
+        }
+    }
+  }
+
+  try {
+    stream?.free();
+  } catch (_) {}
+  try {
+    spotter?.free();
+  } catch (_) {}
+}
+
+/// 主 Isolate 这一侧的 KWS：模式、词集、降级，以及把帧交给后台。
 class StreamingKws {
   StreamingKws({required this.modelDir, required this.onHit});
 
-  /// \u6a21\u578b\u76ee\u5f55\uff08\u56db\u4e2a\u6587\u4ef6\u5728\u91cc\u9762\uff09\u3002
+  /// 模型目录（四个文件在里面）。
   final String modelDir;
 
-  /// \u547d\u4e2d\u56de\u8c03\uff08\u5728\u4e3b Isolate \u4e0a\u8c03\uff09\u3002
+  /// 命中回调（在主 Isolate 上被调）。
   final void Function(KwsHit hit) onHit;
 
   KwsMode _mode = KwsMode.off;
   KwsMode get mode => _mode;
 
-  bool _running = false;
-  bool get running => _running;
-
   bool _ready = false;
-
-  /// \u6a21\u578b\u8f7d\u5165\u5b8c\u6210\uff0c\u4e14\u8bcd\u96c6\u5df2\u88c5\u597d\u3002
   bool get ready => _ready;
 
-  final _ring = KwsRing();
-  final _frames = StreamController<Float32List>.broadcast();
+  bool get running => _worker?.running ?? false;
 
-  /// \u547d\u4e2d\u7684\u539f\u5b50\u6027\uff1a\u4e00\u6b21\u547d\u4e2d\u7684\u5904\u7406\u6ca1\u5b8c\uff0c\u4e0d\u63a5\u4e0b\u4e00\u6b21\u3002
+  KwsWorker? _worker;
+
+  Set<String> _wakeWords = const {};
+  Set<String> _stopWords = const {};
+
   bool _handling = false;
 
-  /// \u8d77\u6765\uff1a\u8bfb\u6a21\u578b\u3001\u5f00\u7ebf\u7a0b\u3002\u5931\u8d25\u8fd4\u56de false\uff0c\u901a\u8bdd\u7167\u65e7\u3002
-  /// 起来；起不来就当没这回事——通话照旧。
-  ///
-  /// 三种情形都返回 false 且 `running == false`：没模型文件、
-  /// sherpa 初始化失败、建不出 stream。调用方不需要 try/catch。
+  /// 告知两套词（`@` 后面那个人读的版本），命中后按模式核对归属。
+  void setWordSets({required Iterable<String> wakeWords, required Iterable<String> stopWords}) {
+    _wakeWords = {for (final word in wakeWords) if (word.trim().isNotEmpty) word.trim()};
+    _stopWords = {for (final word in stopWords) if (word.trim().isNotEmpty) word.trim()};
+  }
+
+  /// 待机只认唤醒词、播报只认急停词。没告知过词表时放行（测试与未来词表）。
+  bool _accepts(String keyword) {
+    final wanted = _mode == KwsMode.standby ? _wakeWords : _stopWords;
+    if (wanted.isEmpty) return true;
+    return wanted.contains(keyword);
+  }
+
+  /// 起来：起后台、载模型。起不来就是 false，通话照旧。
   Future<bool> start() async {
-    if (_running) return _ready;
-    _running = true;
-    final ok = await _spawn();
+    if (_ready) return true;
+    final keywords = File('$modelDir/keywords.txt');
+    if (!await keywords.exists()) return false;
+    final worker = _worker = KwsWorker()
+      ..onHit = (keyword, pcm) {
+        if (!_ready || _mode == KwsMode.off || _handling) return;
+        if (!_accepts(keyword)) return;
+        _handling = true;
+        onHit(KwsHit(keyword: keyword, pcm: pcm, mode: _mode));
+        _handling = false;
+      };
+    final ok = await worker.start(modelDir: modelDir, keywordsFile: keywords.path);
     _ready = ok;
     if (!ok) {
-      _running = false;
-      _spotter = null;
-      _stream = null;
+      _worker = null;
+      await worker.stop();
     }
     return ok;
   }
 
-  Future<bool> _spawn() async {
-    // Four model files plus the keyword list: missing any one means it is not
-    // installed, and the call keeps its old path.
-    for (final name in const [
-      'keywords.txt',
-      'tokens.txt',
-      'encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx',
-      'decoder-epoch-13-avg-2-chunk-16-left-64.onnx',
-      'joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx',
-    ]) {
-      if (!await File('$modelDir/$name').exists()) return false;
-    }
-    try {
-      sherpa.initBindings();
-      _spotter = _createSpotter(modelDir);
-      _stream = _spotter!.createStream();
-    } catch (_) {
-      _spotter = null;
-      _stream = null;
-      return false;
-    }
-    return true;
-  }
-
-  sherpa.KeywordSpotter? _spotter;
-  sherpa.OnlineStream? _stream;
-
-  static sherpa.KeywordSpotter? _createSpotter(String dir) {
-    return sherpa.KeywordSpotter(
-      sherpa.KeywordSpotterConfig(
-        model: sherpa.OnlineModelConfig(
-          transducer: sherpa.OnlineTransducerModelConfig(
-            encoder: '$dir/encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx',
-            decoder: '$dir/decoder-epoch-13-avg-2-chunk-16-left-64.onnx',
-            joiner: '$dir/joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx',
-          ),
-          tokens: '$dir/tokens.txt',
-          numThreads: 1,
-          provider: 'cpu',
-          debug: false,
-        ),
-        keywordsFile: '$dir/keywords.txt',
-      ),
-    );
-  }
-
-  /// \u5207\u6362\u8bcd\u96c6\u3002[\u5f85\u673a] \u65f6\u53ea\u88c5\u5524\u9192\u8bcd\uff0c[`bargeIn`] \u65f6\u53ea\u88c5\u6025\u505c\u8bcd\u3002
-  ///
-  /// \u6ca1\u6a21\u578b\u5c31\u662f\u8bbe\u6210 [KwsMode.off]\uff1a\u533a\u5206\u300c\u4e0d\u542c\u300d\u4e0e\u300c\u542c\u7740\u4f46\u6ca1\u547d\u4e2d\u300d\u3002
-  void setMode(KwsMode mode) {
+  /// 切模式：后台重建 stream，主线程只记一下。
+  Future<void> setMode(KwsMode mode) async {
     _mode = mode;
-    if (mode == KwsMode.off) {
-      _handling = false;
-      return;
-    }
-    // \u8bcd\u96c6\u662f\u5199\u5728 keywords.txt \u91cc\u7684\uff1a\u6362\u6a21\u5f0f\u5c31\u91cd\u5efa\u4e00\u6b21 stream\u3002
-    if (_spotter != null) {
-      _stream?.free();
-      _stream = _spotter!.createStream();
-      _ring.clear();
-    }
+    if (!_ready || mode == KwsMode.off) return;
+    await _worker?.configure(standby: mode == KwsMode.standby, ringSamples: kwsRingSamples);
   }
 
-  /// \u5582\u4e00\u5757 16 kHz Float32 PCM\u3002
+  /// 投一帧 16 kHz Float32 PCM。
   void feed(Float32List samples) {
     if (!_ready || _mode == KwsMode.off) return;
-    _ring.add(samples);
-    final stream = _stream;
-    final spotter = _spotter;
-    if (stream == null || spotter == null) return;
-    try {
-      stream.acceptWaveform(samples: samples, sampleRate: kwsSampleRate);
-      while (spotter.isReady(stream)) {
-        spotter.decode(stream);
-      }
-      final keyword = spotter.getResult(stream).keyword;
-      if (keyword.isEmpty || _handling) return;
-      _handling = true;
-      // \u547d\u4e2d\u540e\u91cd\u7f6e\uff1a\u540c\u4e00\u4e2a\u8bcd\u4e0d\u4f1a\u56e0\u4e00\u6b21\u5ff5\u53e8\u800c\u8fde\u53d1\u3002
-      spotter.reset(stream);
-      final pcm = _ring.snapshot();
-      final mode = _mode;
-      scheduleMicrotask(() {
-        _handling = false;
-        onHit(KwsHit(keyword: _stripTag(keyword), pcm: pcm, mode: mode));
-      });
-    } catch (_) {
-      // \u4e00\u6b21\u8ba1\u7b97\u51fa\u9519\u4e0d\u80fd\u8ba9\u6574\u6761\u901a\u8bdd\u6b7b\u6389\uff1a\u91cd\u5efa\u4e00\u6b21\u5c31\u7ee7\u7eed\u542c\u3002
-      _rebuild();
-    }
+    unawaited(_worker?.feed(samples) ?? Future<bool>.value(false));
   }
 
-  /// keywords.txt \u91cc\u7684 `@` \u540e\u9762\u662f\u4eba\u8bfb\u7684\u90a3\u53e5\uff1b\u6ca1\u6709\u5c31\u7528\u97f3\u7d20\u672c\u8eab\u3002
-  static String _stripTag(String keyword) {
-    final at = keyword.indexOf('@');
-    return at < 0 ? keyword : keyword.substring(at + 1).trim();
-  }
-
-  void _rebuild() {
-    final spotter = _spotter;
-    if (spotter == null) return;
-    try {
-      _stream?.free();
-      _stream = spotter.createStream();
-      _ring.clear();
-    } catch (_) {
-      _ready = false;
-    }
-  }
-
-  /// \u8ddf LiveWords \u5171\u4eab\u540c\u4e00\u6761\u5e27\u6d41\uff1a\u4e0d\u5f00\u7b2c\u4e8c\u4e2a\u5f55\u97f3\u673a\u3002
+  /// 跟 LiveWords 共享同一条帧流（16-bit PCM 字节）。
   StreamSubscription<Uint8List> attach(Stream<Uint8List> frames) {
     return frames.listen((bytes) {
       if (!_ready || _mode == KwsMode.off) return;
-      feed(_toFloat32(bytes));
+      feed(pcm16ToFloat32(bytes));
     });
   }
 
-  /// 16-bit PCM \u5b57\u8282 \u2192 [-1, 1] \u7684 Float32\u3002
-  static Float32List _toFloat32(Uint8List bytes) {
-    final count = bytes.lengthInBytes ~/ 2;
-    final data = ByteData.sublistView(bytes, 0, count * 2);
-    final out = Float32List(count);
-    for (var i = 0; i < count; i++) {
-      out[i] = data.getInt16(i * 2, Endian.little) / 32768.0;
-    }
-    return out;
-  }
-
   Future<void> stop() async {
-    _running = false;
     _ready = false;
     _mode = KwsMode.off;
-    await _frames.close();
-    try {
-      _stream?.free();
-    } catch (_) {}
-    try {
-      _spotter?.free();
-    } catch (_) {}
-    _stream = null;
-    _spotter = null;
+    final worker = _worker;
+    _worker = null;
+    await worker?.stop();
   }
+}
+
+/// 16-bit PCM 字节 → [-1, 1] 的 Float32（KWS 输入格式）。
+Float32List pcm16ToFloat32(Uint8List bytes) {
+  final count = bytes.lengthInBytes ~/ 2;
+  final data = ByteData.sublistView(bytes, 0, count * 2);
+  final out = Float32List(count);
+  for (var i = 0; i < count; i++) {
+    out[i] = data.getInt16(i * 2, Endian.little) / 32768.0;
+  }
+  return out;
 }

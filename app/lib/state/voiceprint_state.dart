@@ -242,6 +242,34 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     }
   }
 
+  /// 待机唤醒的本地验真：比的是 **唤醒词样本**（wakeSamples）。
+  ///
+  /// 为什么不用 verifyBargeInPcm：那一个比的是日常短话样本。「搭档」只有两个字，
+  /// 它的声纹向量与整句话差很远；拿日常样本去比，机主自己也过不了。
+  Future<SpeakerMatchResult> verifyWakeWordPcm(
+    Float32List pcm16k, {
+    VoiceprintSensitivity? sensitivity,
+  }) async {
+    final profile = state.profile;
+    if (profile == null || (profile.chatSamples.isEmpty && profile.wakeSamples.isEmpty)) {
+      return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'not_enrolled');
+    }
+    final path = _modelPath;
+    if (path == null || !state.modelReady) {
+      return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'model_missing');
+    }
+    if (pcm16k.length < pcm16kMinSamples) {
+      return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'too_short');
+    }
+    try {
+      final worker = ref.read(speakerEmbeddingWorkerProvider);
+      final embedding = await worker.extract(path, pcm16k).timeout(const Duration(milliseconds: 1500));
+      return profile.verifyWake(embedding, sensitivity: sensitivity);
+    } catch (_) {
+      return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'extract_failed');
+    }
+  }
+
   /// 播报中急停的 50 ms 本地验真（Batch 2 §6.2，Batch 4 直接复用）。
   ///
   /// 入参是已经抖成 16 kHz、归一化好的 Float32 PCM：不再包 WAV、不再重复包装。

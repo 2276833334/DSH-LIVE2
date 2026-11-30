@@ -211,11 +211,18 @@ class VoiceCallController extends ChangeNotifier {
     this.wakeVerifier,
     this.standbyAnnounce = '好的，有事叫我',
     this.bargeInVerifier,
+    this.wakeWordVerifier,
   });
 
   /// 播报中急停的 50 ms 声纹验真（Batch 4 §8.3 第二关）。
   /// 入参是 KWS 吐出的那一段 16 kHz Float32 PCM。
   final Future<SpeakerMatchResult> Function(Float32List pcm)? bargeInVerifier;
+
+  /// 待机 KWS 唤醒的声纹验真：比的是 **唤醒词样本**，不是日常短话样本。
+  ///
+  /// 为什么要分开：录入时「搭档」只录了两三个字，它的声纹向量与整句话差得远；
+  /// 拿日常样本去比它，分数天生偏低，机主自己也过不了。
+  final Future<SpeakerMatchResult> Function(Float32List pcm)? wakeWordVerifier;
 
   /// 待机状态变了（Batch 3 §7.2）：Batch 4 用它暂停/恢复 198MB 小耳朵、
   /// 切换 KWS 词集。默认 null = 没人关心。
@@ -784,6 +791,8 @@ class VoiceCallController extends ChangeNotifier {
       case SpeechStart(:final over):
         // 一开口就停表：待机倒计时只数安静。
         _cancelStandbyTimer();
+        // 连说的后半句来了：不抢应「在呢」，等这句转写完直接发出去。
+        _cancelPendingWakeReply();
         // 这一句是不是在她还没张嘴的 thinking 期间开口的（补话合流用）。
         _beganWhileThinking = !over && _phase == CallPhase.thinking;
         _live = '';
@@ -1494,6 +1503,7 @@ class VoiceCallController extends ChangeNotifier {
       return;
     }
     _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke_with_text');
+    _cancelPendingWakeReply();
     wakeUp();
     // 剩下的那句当成正常听到的一句走下去（不用用户复述）：
     // 已经识别过了，不再让它重识别一次。
@@ -1517,19 +1527,38 @@ class VoiceCallController extends ChangeNotifier {
   /// 通过就立即唤醒（只喊了词的情形先应一声）；没通过就当没听见。
   Future<void> kwsWakeWord(Float32List pcm) async {
     if (_phase == CallPhase.ended || !_standby) return;
-    final verify = bargeInVerifier;
+    final verify = wakeWordVerifier;
     if (tuning.voiceprintGuard && verify != null) {
       final match = await verify(pcm).catchError((Object _) => SpeakerMatchResult.skipped);
-      if (_phase == CallPhase.ended) return;
-      if (match.kind == SpeakerMatchKind.stranger) {
+      if (_phase == CallPhase.ended || !_standby) return;
+      // 唤醒是一个比较重的动作：要么明确是机主，要么不唤醒。
+      // 「不确定」在这里不给通行（播报中急停才宽一点）。
+      if (match.kind != SpeakerMatchKind.owner) {
         unawaited(const DiagnosticsChannel().recordVoiceStage('kws_wake_rejected'));
         return;
       }
     }
     if (!_standby) return;
     unawaited(const DiagnosticsChannel().recordVoiceStage('kws_wake'));
-    wakeUp(announce: true);
+    // 连说「搭档，帮我查天气」时不抢生「在呢」：待一会儿看看后面有没有正文，
+    // 没有才应一声；有就让它直接发出去（见 [kwsWakeFollowUp] / 待机流水线）。
+    _pendingWakeReply?.cancel();
+    _pendingWakeReply = Timer(_wakeReplyDelay, () {
+      if (_disposed || !_standby) return;
+      wakeUp(announce: true);
+    });
   }
+
+  /// 待机 KWS 命中后，下一句是什么就可以定它了（带正文：直接唤醒并发出去）。
+  void _cancelPendingWakeReply() {
+    _pendingWakeReply?.cancel();
+    _pendingWakeReply = null;
+  }
+
+  Timer? _pendingWakeReply;
+
+  /// 只喊了唤醒词、后面还没有正文时，等多久就应一声。
+  static const _wakeReplyDelay = Duration(milliseconds: 900);
 
   /// 播报中 KWS 命中急停词（Batch 4 §8.3.3）。
   ///
@@ -1562,6 +1591,10 @@ class VoiceCallController extends ChangeNotifier {
       _hushReading();
       return;
     }
+    // _stopForWords() 第一句就是 `if (!_over) return;`：KWS 命中时往往没有一次
+    // SpeechStart（那句话短、门控没来得及开一轮），_over 仍是 false，
+    // 于是急停什么也没停。这里先把它置上，让它真的动手。
+    _over = true;
     _heldByFastStop = true;
     _stopForWords();
   }
@@ -2370,6 +2403,7 @@ class VoiceCallController extends ChangeNotifier {
     _overTimer?.cancel();
     _cueTimer?.cancel();
     _cancelStandbyTimer();
+    _cancelPendingWakeReply();
     _standby = false;
     _hangupTimer?.cancel();
     _hangupTimer = null;
