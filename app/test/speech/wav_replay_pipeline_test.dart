@@ -75,7 +75,7 @@ void main() {
         base: 'https://asr.example.com/v1',
         model: 'FunAudioLLM/SenseVoiceSmall',
         language: 'zh',
-        prompt: 'DSH Go、夸克、营业时间',
+        prompt: 'DSH-LIVE、夸克、营业时间',
       ),
       mockClient,
     );
@@ -83,7 +83,7 @@ void main() {
     expect(capturedBodies.single, contains('name="language"'));
     expect(capturedBodies.single, contains('zh'));
     expect(capturedBodies.single, contains('name="prompt"'));
-    expect(capturedBodies.single, contains('DSH Go、夸克、营业时间'));
+    expect(capturedBodies.single, contains('DSH-LIVE、夸克、营业时间'));
   });
 
   test('WAV replay pipeline filters coughs, routes speech, and records samples', () async {
