@@ -14,6 +14,9 @@ import 'update_sheet.dart';
 /// hasn't skipped. It also tells the controller when the app comes back to
 /// the front, which continues an install waiting on the "install unknown
 /// apps" permission.
+///
+/// DSH-LIVE 定制版不跑这一步：它检查的是原作者仓库里的原版 DSH Go，装上就会和
+/// 这个版本变成两台同包名的应用。手动检查（设置 → 关于）照旧可用。
 class UpdateLaunchCheck extends ConsumerStatefulWidget {
   const UpdateLaunchCheck({super.key, this.delay = const Duration(seconds: 6)});
 
@@ -41,8 +44,16 @@ class _UpdateLaunchCheckState extends ConsumerState<UpdateLaunchCheck> {
     super.dispose();
   }
 
+  /// 启动时自动检查的开关。
+  ///
+  /// DSH-LIVE 是自建定制版：自动检查会去原作者仓库比对原版 DSH Go，一装就是
+  /// 同包名双胞胎，登录态与本地模型都可能被顶掉。所以这里默认关闭，只保留
+  /// 设置 → 关于 里的手动检查。要恢复，把 [launchAutoCheckEnabled] 设为 true。
+  static const launchAutoCheckEnabled = false;
+
   Future<void> _run() async {
     if (!mounted) return;
+    if (!launchAutoCheckEnabled) return;
     final offer = await ref.read(appUpdateProvider.notifier).autoCheckIfDue();
     if (!offer || !mounted) return;
     // Don't cover a page or sheet the person is in, or interrupt typing (raw

@@ -75,7 +75,8 @@ class LiveWords {
   }
 
   Future<void> _feed(Uint8List frame) async {
-    if (_model.isSystem && (_paused || _stopped || !_ownsSystem)) return;
+    if (_paused || _stopped) return;
+    if (_model.isSystem && !_ownsSystem) return;
     final reset = _reset;
     try {
       await _asr.feed(frame);
@@ -134,6 +135,20 @@ class LiveWords {
       if (!_stopped && reset == _reset) _failed(error);
     }
   }
+
+  /// 暂停或恢复（Batch 3 §7.2 / Batch 4 §8.4）：待机时不往识别器喂帧，
+  /// 唤醒瞬间立即恢复。录音本身不动：通话的麦克风不能断。
+  ///
+  /// 哪怕识别器不属于这个实例（被另一个接管了），也只记下这个意愿，不会去动别人。
+  void setPaused(bool paused) {
+    if (_stopped) return;
+    if (_paused == paused) return;
+    _paused = paused;
+    if (paused) _onWords('');
+  }
+
+  /// 是不是正在暂停。
+  bool get pausedNow => _paused;
 
   Future<void> stop() {
     _stopped = true;

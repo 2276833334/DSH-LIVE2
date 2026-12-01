@@ -1,5 +1,5 @@
 {
-  "stateDiagnosticsSubject": "DSH Go diagnostics bundle",
+  "stateDiagnosticsSubject": "DSH-LIVE diagnostics bundle",
   "stateStoragePermission": "No storage permission to save to Downloads",
   "stateDiagnosticsStorageFull": "Not enough storage to create the diagnostics bundle",
   "stateDiagnosticsExportFailed": "Couldn’t export diagnostics bundle",

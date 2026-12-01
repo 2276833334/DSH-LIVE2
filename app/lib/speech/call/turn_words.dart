@@ -17,6 +17,8 @@
 // Practice from voice agents (火山 RTC, Vapi's acknowledgement phrases, LiveKit's
 // false-interruption handling); the word lists are this app's own.
 
+import 'package:flutter/foundation.dart';
+
 import 'voice_tuning.dart';
 
 /// How words spoken over the voice are taken.
@@ -290,3 +292,94 @@ bool stopReading(String text, {VoiceTuning tuning = const VoiceTuning()}) {
   final tight = plain.replaceAll(' ', '');
   return _matchesCommand(tight, plain, active.hush);
 }
+
+// ── 待机（Batch 3 §7.2）───────────────────────────────────────────
+//
+// 待机休眠与挂断不一样：「先休息吧」是让她闭嘴听着，并不结束通话。
+// 这一组只做精确匹配（去标点与空格后完全相等），不做容错：
+// 「我不想休息」这种句子里也有「休息」，但那不是让她待机。
+
+/// 让她进待机的那几句话（去标点后整句相等才算）。
+const _standbyWords = [
+  '先休息吧',
+  '休息吧',
+  '退下',
+  '进入待机',
+  '待机吧',
+  '先待机',
+  '没事了',
+];
+
+/// [text] 是不是在让她进待机（「先休息吧 / 退下 / 没事了」）。
+///
+/// 只认整句：这些话太短，随便一句带着它们的长句（「休息一下再继续」）
+/// 并不是要待机，只有整句就是这句话时才算。
+bool asksStandby(String text) {
+  final plain = text.toLowerCase().replaceAll(_noise, '').trim();
+  if (plain.isEmpty) return false;
+  final tight = plain.replaceAll(' ', '');
+  return _standbyWords.contains(tight) || _standbyWords.contains(plain);
+}
+
+/// 待机时的唤醒词匹配（Batch 3 §7.3）。
+///
+/// [wakeWords] 里的每个词都可以带后续正文（「搭档，帮我查一下天气」）。
+/// 返回 null 表示没命中任何唤醒词；命中时返回剥掉前缀与紧跟标点后的剩余正文
+/// （空串 = 只喊了一声唤醒词）。
+@immutable
+class WakeWordHit {
+  const WakeWordHit({required this.word, required this.remainder});
+
+  /// 命中的那个唤醒词（原样，不是小写版）。
+  final String word;
+
+  /// 剥掉唤醒词与紧跟标点后剩下的那句话。
+  final String remainder;
+}
+
+/// 在 [text] 里找唤醒词（不分大小写，忽略前导空白与标点）。
+///
+/// 一个词只在句首或紧跟标点/空白之后才算：「我不喜欢搭档这个词」里的
+/// 「搭档」不是在叫她。有多个命中时取最长的那个（「搭档啊」与「搭档」）。
+WakeWordHit? matchWakeWord(String text, Iterable<String> wakeWords) {
+  final raw = text.trim();
+  if (raw.isEmpty) return null;
+  final lower = raw.toLowerCase();
+  WakeWordHit? best;
+  for (final word in wakeWords) {
+    final needle = word.trim().toLowerCase();
+    if (needle.isEmpty) continue;
+    // 开头就是它，或者在一个标点/空白之后开头。
+    var from = 0;
+    while (true) {
+      final at = lower.indexOf(needle, from);
+      if (at < 0) break;
+      final ok = at == 0 || _isBoundary(lower.codeUnitAt(at - 1));
+      if (ok) {
+        final remainder = raw
+            .substring(at + needle.length)
+            // 紧跟的标点与空白都算分隔（「搭档，帮我…」）。
+            .replaceFirst(RegExp(r'^[\s　,、，.。!！?？;；:：~～-]+'), '')
+            .trim();
+        if (best == null || needle.length > best.word.length) {
+          best = WakeWordHit(word: word.trim(), remainder: remainder);
+        }
+        break;
+      }
+      from = at + 1;
+    }
+  }
+  return best;
+}
+
+bool _isBoundary(int codeUnit) =>
+    codeUnit == 0x20 ||
+    codeUnit == 0x3000 ||
+    (codeUnit >= 0x21 && codeUnit <= 0x2F) ||
+    (codeUnit >= 0x3A && codeUnit <= 0x40) ||
+    (codeUnit >= 0x5B && codeUnit <= 0x60) ||
+    (codeUnit >= 0x7B && codeUnit <= 0x7E) ||
+    (codeUnit >= 0x3001 && codeUnit <= 0x3002) ||
+    (codeUnit >= 0xFF01 && codeUnit <= 0xFF0F) ||
+    codeUnit == 0xFF1F ||
+    codeUnit == 0x2026;

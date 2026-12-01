@@ -13,6 +13,7 @@ import 'package:dsh_app/speech/call/voice_tuning.dart';
 import 'package:dsh_app/speech/call/voice_turn_judge.dart';
 import 'package:dsh_app/speech/speech_audio.dart';
 import 'package:dsh_app/speech/speech_out.dart';
+import 'package:dsh_app/voice/speaker_voiceprint.dart';
 import 'package:dsh_app/voice/voice_hotword_learner.dart';
 
 import 'speech_fakes.dart';
@@ -165,7 +166,7 @@ void main() {
     late VoiceJudgeAction nextAction;
 
     VoiceCallController makeController({
-      VoiceTuning tuning = const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+      VoiceTuning tuning = const VoiceTuning(fastSlowGate: true),
       bool failJudge = false,
     }) {
       audio = FakeAudio();
@@ -285,11 +286,13 @@ void main() {
       call.hangUp();
     });
 
-    test('Scheme B idle far-field guard: near-field skips judge; far-field invokes judge', () async {
+    test('远场防误触已拆：待机远场不再按距离拦截，近远都走正常流程', () async {
+      // Batch 1 §5.1：「待机远场防误触」彻底拆掉了。待机时开口，不管声音大小，
+      // 都不再因为「远」而被送去 Flash 裁判；只有声纹不确定与智能路由候选才进慢通道。
       final call = makeController();
       await call.start();
 
-      // Near-field idle: direct pass-through without calling judge.
+      // 近场待机：直通。
       cloud.text = '你好';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
@@ -302,26 +305,14 @@ void main() {
       outs.last.emit(const SpeechOutDone());
       await _pump();
 
-      // Far-field idle + IGNORE: dropped silently.
-      nextAction = VoiceJudgeAction.ignore;
-      cloud.text = '电视里在放新闻';
-      audio.emit(const SpeechStart(over: false));
-      audio.emit(Utterance(_toneWav(amplitude: 300), const Duration(milliseconds: 600)));
-      await _pump();
-      expect(judged.length, 1);
-      expect(judged.single.speaking, isFalse);
-      expect(judged.single.proximity, VoiceProximity.far);
-      expect(conversation.sent, ['你好']);
-      expect(call.phase, CallPhase.listening);
-
-      // Far-field idle + TALK: sent to conversation.
-      nextAction = VoiceJudgeAction.talk;
+      // 远场待机：也直通，不再被距离拦截。
       cloud.text = '帮我定个闹钟';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 300), const Duration(milliseconds: 600)));
       await _pump();
-      expect(judged.length, 2);
+      expect(judged, isEmpty, reason: '远场不再单独触发慢通道');
       expect(conversation.sent, ['你好', '帮我定个闹钟']);
+      expect(call.phase, isNot(CallPhase.listening));
       call.hangUp();
     });
 
@@ -415,6 +406,142 @@ void main() {
     });
   });
 
+  // ── Batch 2 §6.5：方案 A 的四道保底锁 ────────────────────────────────
+
+  group('方案 A：声纹先于词库与任务（Batch 2 §6.3）', () {
+    late FakeAudio audio;
+    late FakeConversation conversation;
+    late FakeCloud cloud;
+    late List<FakeOut> outs;
+    late List<VoiceJudgeContext> judged;
+    late VoiceJudgeAction nextAction;
+    late SpeakerMatchResult nextSpeaker;
+    late _SmartFakeConversation smart;
+
+    VoiceCallController make({
+      bool voiceprintGuard = true,
+      VoiceTuning? tuning,
+    }) {
+      audio = FakeAudio();
+      smart = _SmartFakeConversation();
+      conversation = smart;
+      cloud = FakeCloud();
+      outs = [];
+      judged = [];
+      nextAction = VoiceJudgeAction.talk;
+      nextSpeaker = SpeakerMatchResult.skipped;
+      return VoiceCallController(
+        audio: audio,
+        conversation: conversation,
+        recognizer: () async => cloud,
+        voice: () {
+          final out = FakeOut();
+          outs.add(out);
+          return out;
+        },
+        choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.quick),
+        confirmAfter: const Duration(milliseconds: 60),
+        cueAfter: const Duration(milliseconds: 40),
+        tuning: tuning ?? VoiceTuning(fastSlowGate: true, voiceprintGuard: voiceprintGuard),
+        speakerVerifier: (_, {speechDuration}) async => nextSpeaker,
+        turnJudge: (ctx) async {
+          judged.add(ctx);
+          return VoiceJudgeResult(action: nextAction, source: 'fake', raw: nextAction.name);
+        },
+      );
+    }
+
+    test('唤醒后 stranger 说普通聊天：不再硬杀，送 Flash 后 TALK 照常放行', () async {
+      final call = make();
+      await call.start();
+      nextSpeaker = const SpeakerMatchResult(kind: SpeakerMatchKind.stranger, score: 0.2, reason: 'stranger');
+      nextAction = VoiceJudgeAction.talk;
+      cloud.text = '帮我定个明天七点的闹钟';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      expect(judged, hasLength(1), reason: '声纹低也要送慢通道确认');
+      expect(judged.single.speakerHint, contains('非机主旁人'));
+      expect(conversation.sent, ['帮我定个明天七点的闹钟'], reason: 'Flash 说 TALK 就放行');
+      call.hangUp();
+    });
+
+    test('旁人 stranger 说「别念了」：不直接停播，先交慢通道复核', () async {
+      final call = make();
+      await call.start();
+
+      // 机主说一句，让她开始播报。
+      nextSpeaker = const SpeakerMatchResult(kind: SpeakerMatchKind.owner, score: 0.8, reason: 'owner');
+      cloud.text = '讲个故事';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      conversation.reply('从前有座山，山里有座庙。', done: false);
+      await _pump();
+      outs.last.emit(const SpeechOutStarted());
+      await _pump();
+
+      // 旁人喊别念了：词库这一步不让它直接执行。
+      nextSpeaker = const SpeakerMatchResult(kind: SpeakerMatchKind.stranger, score: 0.18, reason: 'stranger');
+      nextAction = VoiceJudgeAction.ignore;
+      cloud.text = '别念了';
+      audio.emit(const SpeechStart(over: true));
+      await _pump();
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      expect(judged, hasLength(1), reason: '旁人说的急停词必须过慢通道');
+      expect(outs.last.stopped, isFalse, reason: 'Flash 判 IGNORE，播报继续');
+      expect(conversation.sent, ['讲个故事']);
+      call.hangUp();
+    });
+
+    test('旁人 stranger 说「打开夸克查天气」：不直接启动手机任务', () async {
+      final call = make();
+      await call.start();
+      nextSpeaker = const SpeakerMatchResult(kind: SpeakerMatchKind.stranger, score: 0.16, reason: 'stranger');
+      nextAction = VoiceJudgeAction.ignore;
+      cloud.text = '打开夸克查天气';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      expect(judged, hasLength(1), reason: '旁人的操控指令要过慢通道');
+      expect(smart.smartTasks.browserRequests, isEmpty, reason: '不能被旁人直接拿去开任务');
+      expect(smart.smartTasks.taken, isEmpty, reason: '也不能走本地任务词库');
+      expect(conversation.sent, isEmpty, reason: 'IGNORE 就不发');
+      call.hangUp();
+    });
+
+    test('机主 owner 说正常聊天：直通主大脑，不调 Flash', () async {
+      final call = make();
+      await call.start();
+      nextSpeaker = const SpeakerMatchResult(kind: SpeakerMatchKind.owner, score: 0.82, reason: 'owner');
+      cloud.text = '今天心情不错';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      expect(judged, isEmpty, reason: '机主的普通聊天不需要过 Flash');
+      expect(conversation.sent, ['今天心情不错']);
+      call.hangUp();
+    });
+
+    test('关掉声纹锁时词库照旧：stranger 的事也就无所谓了', () async {
+      final call = make(voiceprintGuard: false);
+      await call.start();
+      nextSpeaker = const SpeakerMatchResult(kind: SpeakerMatchKind.stranger, score: 0.1, reason: 'stranger');
+      cloud.text = '别念了';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      // 没在播报，别念了没什么可停的；关键是没有因为声纹被丢掉。
+      expect(call.heard, '别念了');
+      call.hangUp();
+    });
+  });
+
   group('VoiceCallController A1 smart routing', () {
     test('smart router triggers browser task, blocks refused tasks, and applies homophone correction', () async {
       final audio = FakeAudio();
@@ -433,7 +560,7 @@ void main() {
           return out;
         },
         choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
-        tuning: const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+        tuning: const VoiceTuning(fastSlowGate: true),
         turnJudge: (_) async => nextResult,
       );
       await call.start();
@@ -456,18 +583,39 @@ void main() {
       outs.last.emit(const SpeechOutDone());
       await _pump();
 
-      // 2. Refused security text is blocked from browser task even if judge says BROWSER_TASK.
+      // 2. 登录 / 付款这些不再在语音这一层被硬拦：判官说 BROWSER_TASK 就照办，
+      //    能不能做由「手机操控」的权限与确认规则当场判定。
       nextResult = const VoiceJudgeResult(
         action: VoiceJudgeAction.browserTask,
         source: 'test',
-        correctedText: '帮我打开微信登录并转账',
+        correctedText: '用浏览器查官网价格，顺便看看登录后的订单',
       );
-      cloud.text = '帮我打开微信登录并转账';
+      cloud.text = '用浏览器查官网价格，顺便看看登录后的订单';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
       await _pump();
-      expect(conversation.smartTasks.browserRequests.length, 1);
-      expect(conversation.sent, ['帮我打开微信登录并转账']);
+      expect(conversation.smartTasks.browserRequests.length, 2, reason: '不再因为「登录」被打回普通聊天');
+      expect(conversation.smartTasks.browserRequests.last.app, isNull, reason: '没点名，用默认浏览器');
+      expect(conversation.sent, isEmpty);
+      outs.last.emit(const SpeechOutStarted());
+      outs.last.emit(const SpeechOutDone());
+      await _pump();
+
+      // 2b. 明确否定词仍然拦：用户说不要用浏览器，就不当浏览器任务。
+      nextResult = const VoiceJudgeResult(
+        action: VoiceJudgeAction.talk,
+        source: 'test',
+        correctedText: '别用夸克了',
+      );
+      cloud.text = '别用夸克了';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+      expect(conversation.smartTasks.browserRequests.length, 2, reason: '否定词不会变成任务');
+      conversation.reply('好的。', done: true);
+      outs.last.emit(const SpeechOutStarted());
+      outs.last.emit(const SpeechOutDone());
+      await _pump();
 
       // 3. Near-field smartRouteCandidate is never dropped by accidental IGNORE.
       nextResult = const VoiceJudgeResult(
@@ -493,15 +641,20 @@ void main() {
       final conversation = _SmartFakeConversation();
       final cloud = FakeCloud();
       final judgedContexts = <VoiceJudgeContext>[];
+      final outs = <FakeOut>[];
       List<CallLearningRecord>? learned;
 
       final call = VoiceCallController(
         audio: audio,
         conversation: conversation,
         recognizer: () async => cloud,
-        voice: () => FakeOut(),
+        voice: () {
+          final out = FakeOut();
+          outs.add(out);
+          return out;
+        },
         choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
-        tuning: const VoiceTuning(fastSlowGate: true, idleFarFieldGuard: true),
+        tuning: const VoiceTuning(fastSlowGate: true),
         hotwordHintProvider: () => '已装App：学习通\n机主专词：无极电竞',
         dynamicHotwordsProvider: () => const ['学习通', '无极电竞'],
         onCallEndedLearn: (records) => learned = records,
@@ -519,6 +672,12 @@ void main() {
       cloud.text = '帮我导航到5G电竞';
       audio.emit(const SpeechStart(over: false));
       audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 600)));
+      await _pump();
+
+      // 第一句的回答开始了：第二句才是独立的一轮（不被合流）。
+      conversation.reply('好的，已导航。', done: true);
+      outs.last.emit(const SpeechOutStarted());
+      outs.last.emit(const SpeechOutDone());
       await _pump();
 
       cloud.text = '去学习通看看';
@@ -541,6 +700,7 @@ void main() {
 
 class _SmartFakeTaskRunner implements CallTaskRunner, SmartCallTaskRunner {
   final browserRequests = <BrowserTaskRequest>[];
+  final taken = <String>[];
 
   @override
   Stream<String> get announcements => const Stream.empty();
@@ -552,10 +712,13 @@ class _SmartFakeTaskRunner implements CallTaskRunner, SmartCallTaskRunner {
   String? get status => null;
 
   @override
-  bool handles(String text) => false;
+  bool handles(String text) => text.contains('夸克') || text == '查到哪了' || text == '别做了';
 
   @override
-  Future<String?> take(String text) async => null;
+  Future<String?> take(String text) async {
+    taken.add(text);
+    return null;
+  }
 
   @override
   void dispose() {}

@@ -167,25 +167,60 @@ void main() {
       expect(asked!.app, '夸克');
       expect(asked.opening, contains('夸克'));
       expect(asked.prompt, contains('公开页面上的营业时间'));
-      expect(asked.prompt, contains('不要登录'));
+      // 能不能登录 / 付款 / 下载由「手机操控」的权限设置统一把关，
+      // 语音这一层只把请求如实转达。
+      expect(asked.prompt, contains('手机操控的权限设置'));
+      expect(asked.prompt, isNot(contains('不要登录')));
+      expect(asked.prompt, isNot(contains('不要下载')));
       // 浏览器 without a name, and Chrome said in English.
       expect(browserTaskRequest('用浏览器查一下官网的营业时间')?.app, isNull);
       expect(browserTaskRequest('open chrome and read the opening hours')?.app, 'Chrome');
     });
 
-    test('anything else stays ordinary chat', () {
+    test('没有围绕浏览器与公开页面的话不算浏览器任务', () {
       for (final said in [
         '今天天气怎么样',
         '帮我查一下明天开会要带什么',
-        '打开夸克登录后看订单',
-        '打开夸克下载营业时间表格',
-        '打开夸克，把官网的营业时间填到表单里',
-        '用浏览器查一下营业时间然后下单',
         '别用浏览器查官网了，直接说',
+        '不要用夸克查了',
         '',
       ]) {
         expect(browserTaskRequest(said), isNull, reason: said);
       }
+    });
+
+    test('登录 / 付款 / 下载这些不再在语音这一层被拦，交给手机操控权限体系把关', () {
+      // 以前这些句子被 _refused 直接打回普通聊天；现在它们照样是一个浏览器任务，
+      // 能不能做由「手机操控」的权限与确认规则当场判定。
+      for (final said in [
+        '打开夸克查一下官网的营业时间，顺便看看登录后的订单',
+        '用夸克看一下官网营业时间，帮我下载下来',
+        '打开夸克查官网价格，顺便把它填到表单里',
+        '用浏览器查一下营业时间然后下单',
+      ]) {
+        expect(browserTaskRequest(said), isNotNull, reason: said);
+        expect(isRefusedBrowserTaskText(said), isFalse, reason: said);
+      }
+    });
+
+    test('明确否定词仍然拦截', () {
+      for (final said in [
+        '别打开夸克',
+        '不要用夸克',
+        '不用打开浏览器',
+        '别用浏览器',
+      ]) {
+        expect(isRefusedBrowserTaskText(said), isTrue, reason: said);
+      }
+      // 没有否定词的普通请求不算拦截。
+      for (final said in ['打开夸克查营业时间', '帮我登录后看订单']) {
+        expect(isRefusedBrowserTaskText(said), isFalse, reason: said);
+      }
+      // 「登录后看订单」不算任务是因为它没有公开页面要素，
+      // 不是因为登录被拦：两件事要分开看。
+      expect(browserTaskRequest('帮我登录后看订单'), isNull);
+      // 同一句里只要有真正的读取动词与公开页面，登录字眼本身不再拦它。
+      expect(browserTaskRequest('打开夸克查官网营业时间，顺便看看登录后的订单'), isNotNull);
     });
 
     test('tolerates browser ASR homophones and natural public queries', () {

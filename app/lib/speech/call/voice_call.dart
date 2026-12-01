@@ -60,6 +60,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../diagnostics/diagnostics_channel.dart';
 import '../../voice/speaker_voiceprint.dart';
+import '../../voice/streaming_kws.dart' show readingCarriesKeyword;
 import '../../voice/voice_hotword_learner.dart';
 import '../speech_audio.dart';
 import '../speech_out.dart';
@@ -204,7 +205,41 @@ class VoiceCallController extends ChangeNotifier {
     this.hotwordHintProvider,
     this.dynamicHotwordsProvider,
     this.onCallEndedLearn,
+    this.hangupGoodbye = '好的，先挂啦',
+    this.hangupGoodbyeTimeout = const Duration(milliseconds: 2500),
+    this.onStandbyChanged,
+    this.wakeVerifier,
+    this.standbyAnnounce = '好的，有事叫我',
+    this.bargeInVerifier,
+    this.wakeWordVerifier,
   });
+
+  /// 播报中急停的 50 ms 声纹验真（Batch 4 §8.3 第二关）。
+  /// 入参是 KWS 吐出的那一段 16 kHz Float32 PCM。
+  final Future<SpeakerMatchResult> Function(Float32List pcm)? bargeInVerifier;
+
+  /// 待机 KWS 唤醒的声纹验真：比的是 **唤醒词样本**，不是日常短话样本。
+  ///
+  /// 为什么要分开：录入时「搭档」只录了两三个字，它的声纹向量与整句话差得远；
+  /// 拿日常样本去比它，分数天生偏低，机主自己也过不了。
+  final Future<SpeakerMatchResult> Function(Float32List pcm)? wakeWordVerifier;
+
+  /// 待机状态变了（Batch 3 §7.2）：Batch 4 用它暂停/恢复 198MB 小耳朵、
+  /// 切换 KWS 词集。默认 null = 没人关心。
+  final void Function(bool standby)? onStandbyChanged;
+
+  /// 待机态的声纹门卫（Batch 3 §7.3 第一步）：未通过就静默丢弃，
+  /// 不调 `cloud.transcribe`。不传时靠 [speakerVerifier]。
+  final Future<SpeakerMatchResult> Function(Uint8List wav, {Duration? speechDuration})? wakeVerifier;
+
+  /// 进待机时说的那句（可选播报）。
+  final String standbyAnnounce;
+
+  /// 听到挂断口令后先说的那句告别（语音指挥挂断，Batch 1 §5.3）。
+  final String hangupGoodbye;
+
+  /// 告别最多占用的时间：到点无论如何挂断，免得一句播音没完就永远挂着。
+  final Duration hangupGoodbyeTimeout;
 
   /// Talking on over her this long is taking the turn, whatever the words:
   /// given explicitly it is what the call uses, and null (the app) leaves the
@@ -402,6 +437,10 @@ class VoiceCallController extends ChangeNotifier {
   Timer? _cueTimer;
   bool _cued = false;
 
+  /// 语音指挥挂断：告别正在说（或等着说完），[_hangupTimer] 是它的兜底时限。
+  bool _hangingUp = false;
+  Timer? _hangupTimer;
+
   VoiceCloud? _cloud;
   StreamSubscription<SpeechAudioEvent>? _audioSub;
   StreamSubscription<CallReply>? _replySub;
@@ -415,6 +454,33 @@ class VoiceCallController extends ChangeNotifier {
   /// The recognition under way when she was skipped before speaking.
   int _hushed = 0;
   bool _disposed = false;
+
+  /// 拼句缓冲（Batch 1 §5.4）：一句还在识别/裁判，人又开口了 —— 前一句的
+  /// 识别结果不丢，先存在这里，下一句转写完再用 「，」拼成一句统一路由。
+  /// 窗口 [_mergeWindow] 内有效，过期的那半句接不上了就作废。
+  final _pendingMergeParts = <String>[];
+  DateTime? _pendingMergeAt;
+
+  /// 待机（Batch 3 §7.2）。
+  ///
+  /// 为什么不动 [CallPhase]：它的枚举值被数十个既有测试穷举，多一个值就要动
+  /// 所有 switch。待机是「听着但不接活」，是 listening 上的一个开关，不是另一个阶段。
+  bool _standby = false;
+  bool get standby => _standby;
+
+  Timer? _standbyTimer;
+
+  /// 思考期补话合流（Batch 1 §5.4）：上一句刚发出去、她还没张嘴，补的这句
+  /// 并进去重发；窗口 [_thinkingMergeWindow]，最多合流 [_thinkingMergeMax] 次。
+  String? _lastSentRaw;
+  DateTime? _lastSentAt;
+  int _thinkingMerges = 0;
+
+  /// 这一句是不是在 thinking 期间开的口（[SpeechStart] 那一刻记下）。
+  bool _beganWhileThinking = false;
+  static const _mergeWindow = Duration(seconds: 3);
+  static const _thinkingMergeWindow = Duration(seconds: 4);
+  static const _thinkingMergeMax = 3;
 
   /// The turn in [_turns] a chat reply belongs to; -1 when none is open. A task
   /// line spoken meanwhile gets a turn of its own and is never overwritten by a
@@ -457,8 +523,14 @@ class VoiceCallController extends ChangeNotifier {
   double get micLevel => _micLevel;
   double get voiceLevel => _voiceLevel;
 
-  /// What the person is saying now (live), else what they said last (recognized).
-  String get heard => (_phase == CallPhase.hearing || _over) && _live.isNotEmpty ? _live : _heard;
+  /// What the person said, as the caption shows it: the recognized words of the
+  /// last utterance, never the live draft. 风格 A: while they speak the screen
+  /// shows the wave and the status line only — a draft from the small ear jumps
+  /// and misspells, and a caption that rewrites itself reads worse than none.
+  /// The clean line goes up as soon as the recognizer answers (about half a
+  /// second after they stop), and the slow channel's correction replaces it in
+  /// place when there is one.
+  String get heard => _heard;
 
   /// Words heard live by the phone's own recognizer. Over her voice, a few real
   /// words (not agreement) are enough: the person is taking the turn.
@@ -701,6 +773,7 @@ class VoiceCallController extends ChangeNotifier {
         } else {
           _speaker = await audio.speaker(_speaker);
         }
+        // 刚接通默认已唤醒（Batch 3 §7.2）：安静到时间才自动进待机。
         _set(CallPhase.listening);
       case CallStart.permission:
         _end(CallEnd.permission);
@@ -716,6 +789,12 @@ class VoiceCallController extends ChangeNotifier {
         _micLevel = value;
         notifyListeners();
       case SpeechStart(:final over):
+        // 一开口就停表：待机倒计时只数安静。
+        _cancelStandbyTimer();
+        // 连说的后半句来了：不抢应「在呢」，等这句转写完直接发出去。
+        _cancelPendingWakeReply();
+        // 这一句是不是在她还没张嘴的 thinking 期间开口的（补话合流用）。
+        _beganWhileThinking = !over && _phase == CallPhase.thinking;
         _live = '';
         _lastLiveCaption = '';
         final out = _out;
@@ -752,11 +831,9 @@ class VoiceCallController extends ChangeNotifier {
         unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
         // Finished before the deadline: the words decide.
         _overTimer?.cancel();
-        // The live words stand in until the recognizer's come back.
+        // The live words are kept only as a rescue for a recognition that comes
+        // back empty (§_recognize): 风格 A never puts a draft on the screen.
         final liveCaption = _live.isNotEmpty ? _live : _lastLiveCaption;
-        if (!(_over && tuning.fastSlowGate && !_heldByFastStop) && liveCaption.isNotEmpty) {
-          _heard = liveCaption;
-        }
         _live = '';
         _lastLiveCaption = '';
         unawaited(_recognize(wav, duration, speechDuration: speechDuration, liveCaption: liveCaption));
@@ -818,6 +895,7 @@ class VoiceCallController extends ChangeNotifier {
     Duration duration, {
     Duration? speechDuration,
     String liveCaption = '',
+    String? knownText,
   }) async {
     final cloud = _cloud;
     if (cloud == null || _muted) return;
@@ -837,8 +915,14 @@ class VoiceCallController extends ChangeNotifier {
       }
       return;
     }
+    // 待机（Batch 3 §7.3）：这一句只能是唤醒词，走待机自己的流水线。
+    if (_standby) return _recognizeInStandby(wav, duration, speechDuration: speechDuration, liveCaption: liveCaption);
     final mine = ++_recognizing;
     _error = null;
+    // 这一句开始时是不是还在 thinking（在 SpeechStart 那一刻记下的）：从 thinking 起步的
+    // 才是「补话」，从 listening / hearing 起步的是新一轮。
+    final wasThinking = _beganWhileThinking;
+    _beganWhileThinking = false;
     if (!_over) _set(CallPhase.thinking);
     final Future<SpeakerMatchResult>? speakerFuture = tuning.voiceprintGuard && speakerVerifier != null
         ? speakerVerifier!(wav, speechDuration: speechDuration).catchError((Object _) => SpeakerMatchResult.skipped)
@@ -846,7 +930,8 @@ class VoiceCallController extends ChangeNotifier {
     String text;
     try {
       unawaited(const DiagnosticsChannel().recordVoiceStage('recognizing', backend: 'cloud'));
-      text = await cloud.transcribe(wav);
+      // 待机唤醒时已经认过了（只剥了一个前缀）：不再重认识一次。
+      text = knownText ?? await cloud.transcribe(wav);
       unawaited(const DiagnosticsChannel().recordVoiceStage('recognized', backend: 'cloud'));
     } catch (error) {
       unawaited(const DiagnosticsChannel().recordVoiceStage('failed', backend: 'cloud'));
@@ -861,17 +946,55 @@ class VoiceCallController extends ChangeNotifier {
       _set(CallPhase.listening);
       return;
     }
-    if (_phase == CallPhase.ended || mine != _recognizing) return;
+    if (_phase == CallPhase.ended) return;
     if (!_hasMeaningfulWords(text) && _hasMeaningfulWords(liveCaption)) {
       if (!_over || _takingTurn(liveCaption)) {
         text = liveCaption.trim();
       }
     }
+    // 拼句缓冲（Batch 1 §5.4）：这句还在认出来的时候，人又开口了（或又有一句已在
+    // 识别）——不能把它丢掉：先存进缓冲，等下一句转写完再拼成一句统一路由。
+    if (_mergeShouldHold(mine, text)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'merged_wait');
+      // The earlier half is kept with its words; when it comes back after the
+      // later one, they are joined in the order they were said.
+      _pendingMergeParts.insert(0, text.trim());
+      _pendingMergeAt = DateTime.now();
+      return;
+    }
+    // A later recognition has the last word: this one is stale.
+    if (mine != _recognizing) return;
+    text = _takeMergeParts(text);
+    // 方案 A（Batch 2 §6.3）：声纹先于词库与任务。
+    //
+    // 为什么要提到这里：原来声纹是在「别念了 / 停 / 别做了」都执行完之后才验的，
+    // 于是旁人或电视一句话就能把 AI 叫停，甚至直接启动手机任务。现在先验声纹：
+    // 明确不是机主时，这些直接动作全部交给慢通道复核。
+    final acoustics = analyzeWavAcoustics(wav, duration: duration, speechDuration: speechDuration);
+    final speakerResult = speakerFuture == null ? SpeakerMatchResult.skipped : await speakerFuture;
+    if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
+    final stranger = tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger;
+    // 风格 A（Batch 1 §5.2）：大耳朵一回来就上屏，不等 Flash。
+    //
+    // 为什么放在这里：识别结束到 Flash 返回之间还有一段空窗口，屏幕上一直空着
+    // 看起来就像卡死了。干净字幕先上，Flash 有 correctedText 时再原地覆盖。
+    // 声纹明确是旁人时不上：那句话不是说给屏幕看的。
+    if (!stranger && _hasMeaningfulWords(text)) {
+      _heard = text.trim();
+      notifyListeners();
+    }
+    // 待机口令（Batch 3 §7.2）：「先休息吧 / 退下 / 没事了」——让她闭嘴听着，
+    // 但不结束通话。旁人说的不算（和急停同一道门）。
+    if (!stranger && !_over && asksStandby(text)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_asked');
+      enterStandby(announce: true);
+      return;
+    }
     // 别念了 / 停止播报 while a reply is being read (or still on its way): only the
     // reading stops. Judged before [_cutIn], which would end the turn and send
     // the words on as a message — and kept even when the reading happened to
     // finish while they were being made out.
-    if (stopReading(text, tuning: tuning) && (over || _out != null || !_replyDone)) {
+    if (!stranger && stopReading(text, tuning: tuning) && (over || _out != null || !_replyDone)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'hush');
       _hushReading();
       return;
@@ -880,12 +1003,13 @@ class VoiceCallController extends ChangeNotifier {
     // words — not for a turn of its own. Nothing is sent, nothing is
     // interrupted, and the rest is read from where the reading stopped, so
     // neither what was queued behind it nor what arrived meanwhile is skipped.
-    if (_over && asksResume(text)) {
+    if (!stranger && _over && asksResume(text)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'resume');
       _carryOn(resume: true);
       return;
     }
-    final taken = over ? overWords(text, tuning: tuning) : OverWords.speech;
+    // 旁人说的「停 / 别念了 / 别做了」不算局部命令：它们不过本地词库，一并送去复核。
+    final taken = (!stranger && over) ? overWords(text, tuning: tuning) : OverWords.speech;
     if (taken == OverWords.backchannel && _over) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'backchannel');
       _carryOn(resume: true);
@@ -907,39 +1031,17 @@ class VoiceCallController extends ChangeNotifier {
     // The phone task the call follows: its request, 查到哪了 and 别做了 are the
     // task's, never the chat's. Judged before [_cutIn], which would end the
     // conversation's turn — the task is not that turn, and it keeps running.
-    if (taken == OverWords.speech && _hasMeaningfulWords(text) && (tasks?.handles(text) ?? false)) {
+    if (!stranger && taken == OverWords.speech && _hasMeaningfulWords(text) && (tasks?.handles(text) ?? false)) {
       _emitSample(wav, duration, speechDuration, liveCaption, text, 'task');
       await _takeTask(text);
       return;
     }
-    final acoustics = analyzeWavAcoustics(wav, duration: duration, speechDuration: speechDuration);
-    final speakerResult = speakerFuture == null ? SpeakerMatchResult.skipped : await speakerFuture;
-    if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
-
-    if (tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger) {
-      _emitSample(
-        wav,
-        duration,
-        speechDuration,
-        liveCaption,
-        text,
-        _over ? 'voiceprint_stranger_over' : 'voiceprint_stranger_idle',
-        acoustics: acoustics,
-        speakerMatch: speakerResult,
-      );
-      if (_over) {
-        _carryOn(resume: true);
-      } else if (_phase == CallPhase.thinking || _phase == CallPhase.hearing) {
-        _set(_out == null ? CallPhase.listening : CallPhase.speaking);
-      }
-      return;
-    }
-
     final judge = turnJudge;
     final judgeOver = _over && tuning.fastSlowGate && !_heldByFastStop;
-    final ownerConfirmed = speakerResult.kind == SpeakerMatchKind.owner;
-    final judgeIdleFar = !_over && tuning.idleFarFieldGuard && acoustics.isFarField && !ownerConfirmed;
     final judgeIdleUncertain = !_over && tuning.voiceprintGuard && speakerResult.kind == SpeakerMatchKind.uncertain;
+    // 唤醒后声纹低与明确旁人都不再硬杀（Batch 2 §6.3.1 / §6.3.3）：
+    // 只把声纹作为 speakerHint 附给 Flash，由它判这句话是不是对 AI 说的。
+    final judgeStranger = tuning.voiceprintGuard && !_heldByFastStop && speakerResult.kind == SpeakerMatchKind.stranger;
     final smartRouteCandidate = !_over &&
         tuning.fastSlowGate &&
         isLikelySmartRouteCandidate(
@@ -953,7 +1055,7 @@ class VoiceCallController extends ChangeNotifier {
     if (judge != null &&
         taken == OverWords.speech &&
         _hasMeaningfulWords(text) &&
-        (judgeOver || judgeIdleFar || judgeIdleUncertain || smartRouteCandidate)) {
+        (judgeOver || judgeIdleUncertain || judgeStranger || smartRouteCandidate)) {
       VoiceJudgeResult verdict;
       try {
         verdict = await judge(
@@ -978,11 +1080,13 @@ class VoiceCallController extends ChangeNotifier {
       }
       if (_phase == CallPhase.ended || mine != _recognizing || _muted) return;
       var effectiveAction = verdict.action;
+      // 只对「近场、声纹不是旁人」的路由候选兜回 TALK：明确是旁人时，
+      // Flash 说 IGNORE 就照办，不硬把它拉回来。
       if (effectiveAction == VoiceJudgeAction.ignore &&
           smartRouteCandidate &&
           !judgeOver &&
-          !judgeIdleFar &&
-          !judgeIdleUncertain) {
+          !judgeIdleUncertain &&
+          !judgeStranger) {
         effectiveAction = VoiceJudgeAction.talk;
       }
       judgeAction = effectiveAction.name;
@@ -995,7 +1099,7 @@ class VoiceCallController extends ChangeNotifier {
             speechDuration,
             liveCaption,
             text,
-            judgeOver ? 'slow_ignore_over' : 'slow_ignore_idle_far',
+            judgeOver ? 'slow_ignore_over' : 'slow_ignore_idle_uncertain',
             acoustics: acoustics,
             judgeAction: judgeAction,
             judgeLatencyMs: judgeLatencyMs,
@@ -1041,6 +1145,21 @@ class VoiceCallController extends ChangeNotifier {
           );
           if (_over) _cutIn();
           _set(_out == null ? CallPhase.listening : CallPhase.speaking);
+          return;
+        case VoiceJudgeAction.hangup:
+          _emitSample(
+            wav,
+            duration,
+            speechDuration,
+            liveCaption,
+            text,
+            'slow_hangup',
+            acoustics: acoustics,
+            judgeAction: judgeAction,
+            judgeLatencyMs: judgeLatencyMs,
+            speakerMatch: speakerResult,
+          );
+          _hangUpByVoice(text);
           return;
         case VoiceJudgeAction.cancelTask:
           if (_hasActiveTask && tasks != null) {
@@ -1090,6 +1209,9 @@ class VoiceCallController extends ChangeNotifier {
           final cleanAsk = (verdict.correctedText != null && _hasMeaningfulWords(verdict.correctedText!))
               ? verdict.correctedText!.trim()
               : text.trim();
+          // 任务要求也是人说的那句话：纠错后的版本立即上屏。
+          _heard = cleanAsk;
+          notifyListeners();
           final smart = tasks is SmartCallTaskRunner ? tasks as SmartCallTaskRunner : null;
           if (smart != null && smart.smartEligible && !isRefusedBrowserTaskText(cleanAsk)) {
             _emitSample(
@@ -1114,6 +1236,11 @@ class VoiceCallController extends ChangeNotifier {
         case VoiceJudgeAction.talk:
           if (verdict.correctedText != null && _hasMeaningfulWords(verdict.correctedText!)) {
             text = verdict.correctedText!.trim();
+          }
+          // Flash 的纠错就地覆盖已上屏的那句：不插入新行、不闪一下。
+          if (_hasMeaningfulWords(text)) {
+            _heard = text.trim();
+            notifyListeners();
           }
           break;
       }
@@ -1155,6 +1282,9 @@ class VoiceCallController extends ChangeNotifier {
       judgeLatencyMs: judgeLatencyMs,
     );
     _heard = text.trim();
+    // 思考期补话无缝合流（Batch 1 §5.4）：上一句刚发出去、她还没张嘴，这句就不是新
+    // 一轮：把旧轮取消掉，两句拼成一句重发，历史里也只留一条完整的。
+    if (wasThinking && _thinkingMerge(text)) return;
     if (_learningRecords.length < 60) {
       _learningRecords.add(
         CallLearningRecord(
@@ -1190,6 +1320,10 @@ class VoiceCallController extends ChangeNotifier {
     _hinted = true;
     _cued = false;
     _cueTimer?.cancel();
+    // 思考期合流的基准：这一句的原文与发出的时刻。
+    // 合流次数不在这里清零：它算的是「一次 thinking 期里补了几回」。
+    _lastSentRaw = _heard;
+    _lastSentAt = DateTime.now();
     if (hushed) {
       if (!_disposed) notifyListeners();
     } else {
@@ -1203,6 +1337,266 @@ class VoiceCallController extends ChangeNotifier {
       _error = const CallSendFailed();
       _set(CallPhase.listening);
     }
+  }
+
+  /// 识别/裁判期拼句（Batch 1 §5.4）：[mine] 这句在认的时候，是不是已经有更新的一句
+  /// 在采集/识别了（或者人又开口了）。播报中的插话不走这条路：那是 [_cutIn] 的事。
+  bool _mergeShouldHold(int mine, String text) {
+    if (!_hasMeaningfulWords(text)) return false;
+    if (_over || _held || _hangingUp) return false;
+    if (_out != null) return false;
+    if (_phase == CallPhase.ended) return false;
+    // 后面又有一句在认：这句先存着，别抢在前面发出去。
+    if (mine != _recognizing) return true;
+    // 这句还未回之前人又开了口（处于 hearing）：两句拼一句。
+    return _phase == CallPhase.hearing;
+  }
+
+  /// 把拼句缓冲里的那几半句与 [text] 拼成一句；超过窗口的当作作废。
+  String _takeMergeParts(String text) {
+    final at = _pendingMergeAt;
+    final fresh = at != null && DateTime.now().difference(at) <= _mergeWindow;
+    final parts = fresh ? List<String>.of(_pendingMergeParts) : <String>[];
+    _pendingMergeParts.clear();
+    _pendingMergeAt = null;
+    final own = text.trim();
+    if (parts.isEmpty) return own;
+    if (own.isNotEmpty) parts.add(own);
+    return parts.join('，');
+  }
+
+  /// 思考期补话（Batch 1 §5.4）：上一句已发出、仍在 thinking 且她还没开口
+  /// （[_out] == null），且距上次发送 ≤ [_thinkingMergeWindow]、合流次数 < [_thinkingMergeMax]。
+  bool _canMergeIntoThinking() {
+    if (_hangingUp || _over || _held) return false;
+    if (_phase != CallPhase.thinking || _out != null) return false;
+    // 她已经张过嘴（这一轮读到过声音）：那就不是「补话」，是新的一轮，不合流。
+    if (_voiced) return false;
+    final raw = _lastSentRaw;
+    final at = _lastSentAt;
+    if (raw == null || at == null) return false;
+    if (_thinkingMerges >= _thinkingMergeMax) return false;
+    return DateTime.now().difference(at) <= _thinkingMergeWindow;
+  }
+
+  /// 把这句并进刚发的那句重发；合并了就返回 true（不再走下面的
+  /// 新一轮流程）。旧轮先取消，历史里那条改成合并后的完整一句。
+  bool _thinkingMerge(String text) {
+    if (!_canMergeIntoThinking()) return false;
+    final previous = _lastSentRaw!;
+    final merged = previous.trim().isEmpty ? text.trim() : '${previous.trim()}，${text.trim()}';
+    _thinkingMerges++;
+    _lastSentRaw = merged;
+    _lastSentAt = DateTime.now();
+    _heard = merged;
+    if (_chatTurn >= 0 && _chatTurn < _turns.length) {
+      _turns[_chatTurn] = CallTurn(merged);
+    }
+    _cueTimer?.cancel();
+    _cued = false;
+    _replyDone = false;
+    _reply = '';
+    _said = '';
+    _voiced = false;
+    _spoken = 0;
+    _unread = false;
+    _heardAt = null;
+    _turn++;
+    _cueTimer = Timer(cueAfter, _cue);
+    notifyListeners();
+    final hint = _spokenHint;
+    final message = [if (!_hinted && hint != null) hint, merged].join('\n');
+    _hinted = true;
+    unawaited(_resendMerged(message));
+    return true;
+  }
+
+  /// 先取消旧轮、再发新句，两步严格串行。
+  ///
+  /// 为什么要等：interrupt() 和 send() 并崩开发时，旧轮的收尾可能跨到新句上去，
+  /// 把刚发出的合并句当成旧轮的一部分消掉。
+  Future<void> _resendMerged(String message) async {
+    try {
+      await conversation.interrupt();
+    } catch (_) {
+      // 取消失败不阻断重发：宁可带着旧轮重发，也不能不发。
+    }
+    if (_phase == CallPhase.ended) return;
+    final sent = await conversation.send(message);
+    if (_phase == CallPhase.ended) return;
+    if (!sent) {
+      _replyDone = true;
+      _error = const CallSendFailed();
+      _set(CallPhase.listening);
+    }
+  }
+
+  /// 待机态收到一句（Batch 3 §7.3）。
+  ///
+  /// 铁桶防守，四步，一步不对就停下，不费流量：
+  /// 1. 本地声纹门卫（零网络）：未通过机主门槛 → 静默丢弃，**不调 transcribe / turnJudge**；
+  /// 2. 唤醒词核对：超长音频（>5 s）不识别；未命中任何唤醒词 → 保持待机；
+  /// 3. 只喊了唤醒词 → 唤醒并说一句「在呢」；
+  /// 4. 唤醒词 + 正文 → 唤醒后直接把正文走正常聊天流程，不用复述。
+  Future<void> _recognizeInStandby(
+    Uint8List wav,
+    Duration duration, {
+    Duration? speechDuration,
+    String liveCaption = '',
+  }) async {
+    final cloud = _cloud;
+    if (cloud == null || _muted || _phase == CallPhase.ended) return;
+    final activeDuration = speechDuration ?? duration;
+
+    // 第一步：本地声纹门卫。
+    final verify = wakeVerifier ?? speakerVerifier;
+    if (tuning.voiceprintGuard && verify != null) {
+      final match = await verify(wav, speechDuration: speechDuration).catchError(
+        (Object _) => SpeakerMatchResult.skipped,
+      );
+      if (_phase == CallPhase.ended) return;
+      // 明确不是机主：不识别、不判、不唤醒。
+      if (match.kind == SpeakerMatchKind.stranger) {
+        _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_voiceprint_reject', speakerMatch: match);
+        if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+        return;
+      }
+    }
+
+    // 第二步：超长的背景音不识别（录音是环录的，不能当成一句话）。
+    if (activeDuration > const Duration(seconds: 5)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_too_long');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+
+    // 第三步：认出它是什么。大耳朵没回来就靠小耳朵的实时字。
+    String text;
+    try {
+      text = await cloud.transcribe(wav);
+    } catch (_) {
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_asr_error');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+    if (_phase == CallPhase.ended || _muted) return;
+    if (!_hasMeaningfulWords(text) && _hasMeaningfulWords(liveCaption)) text = liveCaption.trim();
+    if (!_hasMeaningfulWords(text)) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+
+    final hit = matchWakeWord(text, tuning.wakeWords);
+    if (hit == null) {
+      // 没叫她：机主在待机时跟旁人聊天不该把她叫醒。
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word');
+      if (_phase == CallPhase.hearing) _set(CallPhase.listening);
+      return;
+    }
+
+    // 第四步：命中了。只喊了词：应一声就完事；带着正文：直接往下走。
+    final remainder = hit.remainder.trim();
+    if (remainder.isEmpty) {
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke');
+      wakeUp(announce: true);
+      return;
+    }
+    _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke_with_text');
+    _cancelPendingWakeReply();
+    wakeUp();
+    // 剩下的那句当成正常听到的一句走下去（不用用户复述）：
+    // 已经识别过了，不再让它重识别一次。
+    await _recognize(
+      wav,
+      duration,
+      speechDuration: speechDuration,
+      liveCaption: remainder,
+      knownText: remainder,
+    );
+  }
+
+  // ── KWS 快通道（Batch 4 §8.3）────────────────────────────
+  //
+  // 两条入口，一条是待机唤醒，一条是播报中急停。两条都要先过台词冲突盾
+  // 与 50 ms 声纹两道关，过了才真动手。
+
+  /// 待机时 KWS 命中唤醒词（Batch 4 §8.3.2）。
+  ///
+  /// [pcm] 是命中时的 1 秒环形缓冲：先拿它跑 ~50 ms 的本地验真。
+  /// 通过就立即唤醒（只喊了词的情形先应一声）；没通过就当没听见。
+  Future<void> kwsWakeWord(Float32List pcm) async {
+    if (_phase == CallPhase.ended || !_standby) return;
+    final verify = wakeWordVerifier;
+    if (tuning.voiceprintGuard && verify != null) {
+      final match = await verify(pcm).catchError((Object _) => SpeakerMatchResult.skipped);
+      if (_phase == CallPhase.ended || !_standby) return;
+      // 唤醒是一个比较重的动作：要么明确是机主，要么不唤醒。
+      // 「不确定」在这里不给通行（播报中急停才宽一点）。
+      if (match.kind != SpeakerMatchKind.owner) {
+        unawaited(const DiagnosticsChannel().recordVoiceStage('kws_wake_rejected'));
+        return;
+      }
+    }
+    if (!_standby) return;
+    unawaited(const DiagnosticsChannel().recordVoiceStage('kws_wake'));
+    // 连说「搭档，帮我查天气」时不抢生「在呢」：待一会儿看看后面有没有正文，
+    // 没有才应一声；有就让它直接发出去（见 [kwsWakeFollowUp] / 待机流水线）。
+    _pendingWakeReply?.cancel();
+    _pendingWakeReply = Timer(_wakeReplyDelay, () {
+      if (_disposed || !_standby) return;
+      wakeUp(announce: true);
+    });
+  }
+
+  /// 待机 KWS 命中后，下一句是什么就可以定它了（带正文：直接唤醒并发出去）。
+  void _cancelPendingWakeReply() {
+    _pendingWakeReply?.cancel();
+    _pendingWakeReply = null;
+  }
+
+  Timer? _pendingWakeReply;
+
+  /// 只喊了唤醒词、后面还没有正文时，等多久就应一声。
+  static const _wakeReplyDelay = Duration(milliseconds: 900);
+
+  /// 播报中 KWS 命中急停词（Batch 4 §8.3.3）。
+  ///
+  /// 第一关：台词冲突盾——AI 正在念的那段里就有这个词，就不硬停，
+  /// 交回小耳朵与慢通道。第二关：50 ms 本地声纹，明显不是机主就不停。
+  Future<void> kwsBargeIn({required String keyword, required Float32List pcm}) async {
+    if (_phase == CallPhase.ended) return;
+    if (_out == null && !_over) return;
+
+    // 第一关：台词冲突盾。
+    final reading = readingText(_reply, _said);
+    if (readingCarriesKeyword(reading, keyword)) {
+      unawaited(const DiagnosticsChannel().recordVoiceStage('kws_bargein_echo'));
+      return;
+    }
+
+    // 第二关：本地声纹。
+    final verify = bargeInVerifier;
+    if (tuning.voiceprintGuard && verify != null) {
+      final match = await verify(pcm).catchError((Object _) => SpeakerMatchResult.skipped);
+      if (_phase == CallPhase.ended) return;
+      if (match.kind == SpeakerMatchKind.stranger) {
+        unawaited(const DiagnosticsChannel().recordVoiceStage('kws_bargein_rejected'));
+        return;
+      }
+    }
+    if (_phase == CallPhase.ended) return;
+    unawaited(const DiagnosticsChannel().recordVoiceStage('kws_bargein'));
+    if (stopReading(keyword, tuning: tuning)) {
+      _hushReading();
+      return;
+    }
+    // _stopForWords() 第一句就是 `if (!_over) return;`：KWS 命中时往往没有一次
+    // SpeechStart（那句话短、门控没来得及开一轮），_over 仍是 false，
+    // 于是急停什么也没停。这里先把它置上，让它真的动手。
+    _over = true;
+    _heldByFastStop = true;
+    _stopForWords();
   }
 
   /// 四期: whether [text] is the person taking the turn, or a sentence that only
@@ -1235,6 +1629,11 @@ class VoiceCallController extends ChangeNotifier {
   Future<void> _takeSmartTask(String displayText, Future<String?> Function() action) async {
     final task = tasks;
     if (task == null) return;
+    // 风格 A：对手机说的那句就是屏幕上的那句（纠错后的版本）。
+    if (_hasMeaningfulWords(displayText)) {
+      _heard = displayText.trim();
+      notifyListeners();
+    }
     // Whatever she was reading belongs to the conversation: the reading stops
     // here and its turn is left running there (the task is not that turn). None
     // of what it still writes is read over the task's answer.
@@ -1244,7 +1643,7 @@ class VoiceCallController extends ChangeNotifier {
     _chatTurn = -1;
     _stopVoice();
     _voiced = false;
-    _turns.add(CallTurn(displayText.trim()));
+    _turns.add(CallTurn(_hasMeaningfulWords(displayText) ? displayText.trim() : _heard));
     _held = false;
     _heldAt = null;
     _heldMs = null;
@@ -1343,6 +1742,8 @@ class VoiceCallController extends ChangeNotifier {
 
   void _onTaskProgress(String text) {
     if (_phase == CallPhase.ended || text.trim().isEmpty) return;
+    // 任务在跑就不进待机；一停下来马上重新数。
+    _cancelStandbyTimer();
     if (!_replyDone || _out != null || _over || _phase == CallPhase.hearing) {
       // The state behind the one being read: the newer one replaces it.
       _pendingProgress = text;
@@ -1398,7 +1799,11 @@ class VoiceCallController extends ChangeNotifier {
       // 四期: a reply whose reading was let go without a resume is not read any
       // more: its text still comes (and the call shows it), its voice does not.
       if (!_held && !_unread) {
-        if (_spoken == 0) unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
+        if (_spoken == 0) {
+          // 她开始说了：这一次的合流窗口关上，下回从头算。
+          _thinkingMerges = 0;
+          unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
+        }
         var out = _out;
         if (out == null) {
           // 四期: a voice made for what arrived late does not begin at the reply's
@@ -1712,6 +2117,11 @@ class VoiceCallController extends ChangeNotifier {
         case SpeechOutDone():
           _said = _saidInReply(out);
           _clearVoice(out);
+          // 挂断的告别播完了：通话到此为止，不再回到聆听。
+          if (_hangingUp) {
+            _hangupNow();
+            return;
+          }
           if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
             _set(CallPhase.listening);
           }
@@ -1721,6 +2131,11 @@ class VoiceCallController extends ChangeNotifier {
           _clearVoice(out);
           _voiced = false;
           _error = error;
+          // 告别没能播出来也不拖着：照样挂断。
+          if (_hangingUp) {
+            _hangupNow();
+            return;
+          }
           if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
           _drainTasks();
       }
@@ -1829,7 +2244,144 @@ class VoiceCallController extends ChangeNotifier {
     _drainTasks();
   }
 
+  // ── 待机（Batch 3 §7.2）───────────────────────────────
+
+  /// 进入待机：听着，但不接活。
+  ///
+  /// 谁调它：语音口令「先休息吧」、自动倒计时、界面上的手动按钮。
+  /// [announce] 为真时先说一句「好的，有事叫我」。
+  void enterStandby({bool announce = false}) {
+    if (_phase == CallPhase.ended || _standby) return;
+    _standby = true;
+    _cancelStandbyTimer();
+    unawaited(const DiagnosticsChannel().recordVoiceStage('standby_entered'));
+    if (announce) {
+      final line = standbyAnnounce.trim();
+      if (line.isNotEmpty && _out == null) {
+        _sayStandbyLine(line);
+      }
+    }
+    onStandbyChanged?.call(true);
+    notifyListeners();
+  }
+
+  /// 离开待机。[announce] 为真时说一句应答（默认「在呢」）。
+  void wakeUp({bool announce = false}) {
+    if (_phase == CallPhase.ended || !_standby) return;
+    _standby = false;
+    unawaited(const DiagnosticsChannel().recordVoiceStage('standby_left'));
+    if (announce) {
+      final line = tuning.wakeReplyText.trim();
+      if (line.isNotEmpty && _out == null) _sayStandbyLine(line);
+    }
+    onStandbyChanged?.call(false);
+    notifyListeners();
+  }
+
+  /// 待机里的一句短话：走和回复一样的朗读路径，但不进历史、不算一轮。
+  void _sayStandbyLine(String line) {
+    _stopVoice();
+    _voiced = false;
+    _unread = false;
+    _spoken = line.length;
+    _replyDone = true;
+    _reply = '';
+    _said = '';
+    final out = _out = _newVoice();
+    out.add(line);
+    out.finish();
+    _set(CallPhase.speaking);
+  }
+
+  /// 待机倒计时重置：一开口、一开始播报、一有任务就重新数。
+  void _restartStandbyCountdown() {
+    _cancelStandbyTimer();
+    // 读 tuning 本身，不读 active：待机不属于三期开关，
+    // 开关关着的时候待机也要照常生效。
+    final seconds = tuning.autoStandbySeconds;
+    if (seconds <= 0 || _standby || _phase == CallPhase.ended) return;
+    if (_phase != CallPhase.listening || _out != null || !_replyDone || _hasActiveTask) return;
+    _standbyTimer = Timer(Duration(seconds: seconds), () {
+      if (_disposed || _phase == CallPhase.ended) return;
+      if (_phase != CallPhase.listening || _out != null || !_replyDone || _hasActiveTask) return;
+      enterStandby();
+    });
+  }
+
+  void _cancelStandbyTimer() {
+    _standbyTimer?.cancel();
+    _standbyTimer = null;
+  }
+
   void hangUp() => _end(CallEnd.hungUp);
+
+  /// 听到「挂断电话 / 帮我挂了 / 结束通话」: stop whatever is being read, say a short
+  /// goodbye, and hang up once it has been read — or after [hangupGoodbyeTimeout]
+  /// at the latest, so a voice that never finishes cannot keep the call open.
+  ///
+  /// The turn behind the reading is interrupted outside [hangUp]'s own cleanup:
+  /// [_end] is called when the goodbye is over, and until then the call still
+  /// has its microphone and its conversation.
+  void _hangUpByVoice(String said) {
+    if (_phase == CallPhase.ended || _hangingUp) return;
+    _hangingUp = true;
+    unawaited(const DiagnosticsChannel().recordVoiceStage('hangup_by_voice'));
+    _overTimer?.cancel();
+    _cueTimer?.cancel();
+    _over = false;
+    _heldByFastStop = false;
+    _held = false;
+    _heldAt = null;
+    _heldMs = null;
+    _heldFrom = null;
+    _ducked = false;
+    _taskQueue.clear();
+    _pendingProgress = null;
+    _stopVoice();
+    _voiced = false;
+    _unread = false;
+    _chatTurn = -1;
+    // The turn behind the goodbye is not wanted: it is interrupted before the
+    // goodbye is spoken, so nothing of it can land on top of the farewell.
+    final wasOpen = !_replyDone;
+    _replyDone = true;
+    if (wasOpen) unawaited(conversation.interrupt());
+    final goodbye = hangupGoodbye.trim();
+    _reply = goodbye;
+    _said = '';
+    _spoken = 0;
+    _turn++;
+    // 这一句就是要挂电话的那句：它没有发给对话，但已经说过了。
+    final you = said.trim().isEmpty ? _heard : said.trim();
+    _heard = you;
+    if (_turns.isEmpty) {
+      _turns.add(CallTurn(you, her: goodbye));
+    } else {
+      _turns.last = CallTurn(_turns.last.you.isEmpty ? you : _turns.last.you, her: goodbye);
+    }
+    _hangupTimer?.cancel();
+    _hangupTimer = Timer(hangupGoodbyeTimeout, () {
+      if (!_disposed) _end(CallEnd.hungUp);
+    });
+    if (goodbye.isEmpty) {
+      _hangupNow();
+      return;
+    }
+    final out = _out = _newVoice();
+    _spoken = goodbye.length;
+    out.add(goodbye);
+    out.finish();
+    _set(CallPhase.speaking);
+    notifyListeners();
+  }
+
+  /// The goodbye is done (or never could be said): the call ends here.
+  void _hangupNow() {
+    _hangupTimer?.cancel();
+    _hangupTimer = null;
+    _hangingUp = false;
+    _end(CallEnd.hungUp);
+  }
 
   /// The app went to the background on a host that gives a backgrounded app no
   /// microphone (iOS, HarmonyOS): the call ends rather than listen to silence.
@@ -1850,6 +2402,12 @@ class VoiceCallController extends ChangeNotifier {
     _ended = why;
     _overTimer?.cancel();
     _cueTimer?.cancel();
+    _cancelStandbyTimer();
+    _cancelPendingWakeReply();
+    _standby = false;
+    _hangupTimer?.cancel();
+    _hangupTimer = null;
+    _hangingUp = false;
     _heldByFastStop = false;
     _heldMs = null;
     _cutMs = null;
@@ -1876,6 +2434,13 @@ class VoiceCallController extends ChangeNotifier {
       unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
     }
     _phase = phase;
+    // 待机倒计时只在「安静听着」时走：一开口、一进 thinking 或 speaking
+    // 就停下来，回到 listening 重新数。
+    if (phase == CallPhase.listening) {
+      _restartStandbyCountdown();
+    } else {
+      _cancelStandbyTimer();
+    }
     if (!_disposed) notifyListeners();
   }
 

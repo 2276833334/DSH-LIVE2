@@ -49,14 +49,14 @@ void main() {
     final [quick, normal, patient] = tuning.pauses;
     expect(quick.name, 'quick');
     expect(quick.done, const Duration(milliseconds: 200));
-    expect(quick.force, const Duration(milliseconds: 3000));
-    expect(quick.hangover, const Duration(milliseconds: 700));
+    expect(quick.force, const Duration(milliseconds: 1200));
+    expect(quick.hangover, const Duration(milliseconds: 650));
     expect(normal.done, const Duration(milliseconds: 600));
-    expect(normal.force, const Duration(milliseconds: 3500));
-    expect(normal.hangover, const Duration(milliseconds: 1000));
+    expect(normal.force, const Duration(milliseconds: 1600));
+    expect(normal.hangover, const Duration(milliseconds: 950));
     expect(patient.done, const Duration(milliseconds: 1200));
-    expect(patient.force, const Duration(milliseconds: 5000));
-    expect(patient.hangover, const Duration(milliseconds: 1600));
+    expect(patient.force, const Duration(milliseconds: 2600));
+    expect(patient.hangover, const Duration(milliseconds: 1400));
   });
 
   test('on: the call judges by this tuning, its deadline included', () {

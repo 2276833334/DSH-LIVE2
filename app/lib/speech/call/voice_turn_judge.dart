@@ -11,7 +11,12 @@ import '../deepseek_speech.dart';
 import 'voice_acoustics.dart';
 
 /// Slow-channel decision returned by DeepSeek for a transcribed utterance.
-enum VoiceJudgeAction { ignore, talk, hush, stop, cancelTask, taskProgress, browserTask }
+///
+/// [hangup] is the one action that ends the call: the person asked for the call
+/// to be hung up (挂断电话 / 帮我挂了 / 结束通话 / 先挂了拜拜), which is not the idle
+/// rest of [ignore]'s cousin 待机休眠 (先休息吧 / 没事了) and not an ordinary
+/// goodbye (明天见 — [talk]).
+enum VoiceJudgeAction { ignore, talk, hush, stop, cancelTask, taskProgress, browserTask, hangup }
 
 @immutable
 class VoiceJudgeTurn {
@@ -75,12 +80,14 @@ const _judgeSystemPrompt = '''你是语音通话的意图裁判与文字纠错�
 {"action":"<标签>","text":"<纠错后的原话>","app":"<可选浏览器名>"}
 标签说明：
 - TALK：面向助手的正常聊天、打招呼与唤醒（如“哈喽”“hello”“你好”“在吗”“听得到吗”“喂”）、追问纠正，以及非浏览器类的手机App操控指令（如QQ音乐放歌、百度/高德地图导航、微信、淘宝、日历等）。如果语音转写有明显同音错别字（如“吴当然→无障碍”“温柔文章→温柔翻唱”“5G电竞/无G电竞→无极电竞”），请在 text 中结合上下文顺手修正；无明显错字则保留原话。
-- BROWSER_TASK：仅当用户想用浏览器查公开网页信息（营业时间/门票/价格/金价/官网/天气/百科/攻略等，即使把“夸克”误转成“跨克/挂科/快克”或未提浏览器名），且不涉及登录、密码、验证码、填表、付款、转账、下单、下载、安装、发消息、删除、shell/权限。提到浏览器名时填 app（如“夸克”“Chrome”），否则省略 app。
+- BROWSER_TASK：当用户希望通过手机浏览器或手机任务查询/操作页面时选此项（如查营业时间/门票/价格/金价/官网/天气/百科/攻略，或打开某个页面做查询、登录、下单、发消息等操作；即使把“夸克”误转成“跨克/挂科/快克”或未提浏览器名也算）。具体敏感权限由手机操控设置统一把关，不在此判定。提到浏览器名时填 app（如“夸克”“Chrome”），否则省略 app。
 - TASK_PROGRESS：仅当存在运行中的后台手机任务时，询问任务进度。
 - CANCEL_TASK：仅当存在运行中的后台手机任务时，要求“算了不查了/别找了/停掉这个任务”。
 - HUSH：让助手别念了、安静（含同音误识别，如“别谅了”“别读了”“别练了”）。
-- STOP：让助手停下、等等、打住（含连读如“停停停”“先停一下”）。
-- IGNORE：仅用于明显对旁人说的闲聊、电视背景音、无意义附和（如“帮我递一下纸巾”“晚上吃啥”“嗯嗯”）。凡是打招呼或包含明确操控/播放/导航/查询指令的话，即使有错别字也绝不能判为 IGNORE。''';
+- STOP：让助手停下、等等、打住（含连读如“停停停”“先停一下”），也包含长句与指代说法（“你现在先别做了”“你先把播放停一下”“刚刚那个计划先停下”“这个方案我不认可你先停”）。
+- HANGUP：仅当用户明确要求挂断或结束本次通话（如“挂断电话”“帮我挂了”“结束通话”“先挂了拜拜”“挂了吧”）。注意区分：待机休眠（“先休息吧”“没事了”“先待机”“退下”）不是 HANGUP；普通闲聊告别（“明天见”“回头聊”“晚安”）也不是 HANGUP，按 TALK 处理。
+- IGNORE：仅用于明显对旁人说的闲聊、电视背景音、无意义附和（如“帮我递一下纸巾”“晚上吃啥”“嗯嗯”）。凡是打招呼或包含明确操控/播放/导航/查询指令的话，即使有错别字也绝不能判为 IGNORE。
+- 声纹参考（如果有）只作辅助：只要这句话包含明确指令、提问、打招呼，或承接最近几轮话题，就必须放行（TALK 或对应的 HUSH/STOP/CANCEL_TASK/TASK_PROGRESS/BROWSER_TASK）；只有当声纹偏低且内容明显是旁人生活闲聊、电视旁白时，才能判 IGNORE。''';
 
 String _clip(String text, int maxChars) {
   final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -123,6 +130,9 @@ String _clip(String text, int maxChars) {
 
 VoiceJudgeAction parseVoiceJudgeAction(String raw, {required bool hasActiveTask}) {
   final upper = raw.toUpperCase().trim();
+  // HANGUP first: the label carries no other label's name, and it is the one
+  // action a stray IGNORE-like word must never swallow — 挂了吧 ends the call.
+  if (upper.contains('HANGUP') || upper.contains('HANG_UP')) return VoiceJudgeAction.hangup;
   if (upper.contains('CANCEL_TASK')) {
     return hasActiveTask ? VoiceJudgeAction.cancelTask : VoiceJudgeAction.talk;
   }

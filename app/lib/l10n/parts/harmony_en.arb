@@ -33,7 +33,7 @@
   "harmonyLiveUnavailable": "This version has no progress notification",
   "harmonySchedulesLocal": "Tasks on this phone only fire while the app is running: they won't run on time while the system has it suspended",
   "harmonyPageUnavailable": "This page isn't available in this version",
-  "harmonyNotificationSettingsFailed": "Couldn’t open system settings. Turn on notifications in Settings → Notifications & status bar → DSH Go.",
+  "harmonyNotificationSettingsFailed": "Couldn’t open system settings. Turn on notifications in Settings → Notifications & status bar → DSH-LIVE.",
   "harmonySearchUnavailable": "This isn't available in this version",
   "harmonyCredentialsSection": "Keys",
   "harmonyCredentialsUnreadable": "Saved keys can’t be read",
@@ -77,7 +77,7 @@
   "harmonyLiveFooter": "This is a plain notification. It stops updating once the system suspends the app.",
   "harmonyLockScreenPrivacy": "Whether the lock screen shows chat content is up to the system: check its lock screen notification setting",
   "harmonyLiveBlockedTitle": "The system isn't allowing progress notifications",
-  "harmonyLiveBlockedText": "Turn on notifications for DSH Go in system settings",
+  "harmonyLiveBlockedText": "Turn on notifications for DSH-LIVE in system settings",
   "harmonyAlertsOffTitle": "Alert notifications are off",
   "harmonyAlertsOffText": "You won't be alerted when a reply finishes or needs your approval",
   "harmonyEnableBanner": "Banners are off by default. To see them, turn on banner notifications",
@@ -116,7 +116,13 @@
   "harmonySafeReopenNote": "Replies in progress stop, and the app reopens.",
   "harmonyRestoredReopening": "Restored the last good configuration. The app is reopening",
   "harmonySafeRepairPrompt": "My DSH has a problem in normal mode ({what}). It's in Safe mode now, on the default configuration that comes with the app, and my own configuration is untouched. Find the cause, and tell me what you'd change before changing it.",
-  "@harmonySafeRepairPrompt": {"placeholders": {"what": {"type": "String"}}},
+  "@harmonySafeRepairPrompt": {
+    "placeholders": {
+      "what": {
+        "type": "String"
+      }
+    }
+  },
   "harmonyRemindersTitle": "Alarms and timers",
   "harmonyRemindersCanHint": "The system reminds you when it's time; the engine doesn't run for it. The system can still say no, and the AI is told",
   "harmonyRemindersNoBuild": "This version doesn't have system reminders",

@@ -16,6 +16,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show ChangeNotifier, ValueChanged;
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
@@ -24,6 +25,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../../companion/companion_voice.dart';
+import '../../../diagnostics/diagnostics_channel.dart';
 import '../../../companion/companion_voice_source.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/android_features.dart' show operatingSystemProvider;
@@ -42,7 +44,10 @@ import '../../../speech/speech_audio.dart';
 import '../../../speech/speech_out.dart';
 import '../../../speech/speech_settings.dart';
 import '../../../speech/voice_cloud.dart';
+import '../../../state/kws_state.dart';
+import '../../../voice/kws_keywords.dart';
 import '../../../voice/live_words.dart';
+import '../../../voice/streaming_kws.dart';
 import '../../../voice/native_trial.dart';
 import '../../../voice/streaming_asr_model.dart';
 import '../../../voice/streaming_pcm.dart';
@@ -96,6 +101,23 @@ class VoiceCallSession {
       speakerVerifier: _container.read(voiceSpeakerVerifierProvider),
       hotwordHintProvider: () => _container.read(hotwordDbProvider).database.slowGuardHint(),
       dynamicHotwordsProvider: () => _container.read(hotwordDbProvider).database.slowGuardTriggerTerms(),
+      // 待机时的声纹门卫（Batch 3 §7.3）：最小 350 ms，先比唤醒词样本。
+      wakeVerifier: (wav, {speechDuration}) => _container
+          .read(voiceprintProvider.notifier)
+          .verifyWakeWordWav(
+            wav,
+            speechDuration: speechDuration,
+            sensitivity: _container.read(callSettingsProvider).voiceprintSensitivity,
+          ),
+      onStandbyChanged: _standbyChanged,
+      // 播报中急停的 50 ms 本地声纹（Batch 4 §8.3）：阈值比唤醒时宽 0.06。
+      bargeInVerifier: (pcm) => _container
+          .read(voiceprintProvider.notifier)
+          .verifyBargeInPcm(pcm, sensitivity: _container.read(callSettingsProvider).voiceprintSensitivity),
+      // 待机唤醒的声纹：比的是唤醒词样本，不是日常短话样本（见 VoiceCallController.wakeWordVerifier）。
+      wakeWordVerifier: (pcm) => _container
+          .read(voiceprintProvider.notifier)
+          .verifyWakeWordPcm(pcm, sensitivity: _container.read(callSettingsProvider).voiceprintSensitivity),
       onCallEndedLearn: (records) {
         if (!_disposed) unawaited(_container.read(hotwordDbProvider.notifier).learnFromRecords(records));
       },
@@ -128,6 +150,10 @@ class VoiceCallSession {
 
   /// Live captions, once the call listens, when the streaming model is on the phone.
   LiveWords? _live;
+
+  /// 离线 KWS（Batch 4）：下了模型、开得起才有它。
+  StreamingKws? _kws;
+  StreamSubscription<Uint8List>? _kwsFrames;
 
   /// Her voice for the next reply.
   late CompanionVoiceSettings _voice =
@@ -245,8 +271,11 @@ class VoiceCallSession {
     _call.tuning = VoiceTuning(
       enabled: _isAndroid && saved.phase3Realtime,
       fastSlowGate: _isAndroid,
-      idleFarFieldGuard: _isAndroid && saved.idleFarFieldGuard,
       voiceprintGuard: _isAndroid && saved.voiceprintGuard,
+      // 待机与唤醒（Batch 3 §7.1）：三项设置随通话开始注入。
+      wakeWords: saved.wakeWords,
+      wakeReplyText: saved.wakeReplyText,
+      autoStandbySeconds: saved.autoStandbySeconds,
     );
     final pcm = _container.read(streamingPcmCaptureProvider);
     final asr = _container.read(streamingAsrProvider);
@@ -285,6 +314,8 @@ class VoiceCallSession {
         },
       );
       await live.start();
+      // KWS 是跟着小耳朵一起起的：它们共享同一条帧流。
+      unawaited(_startKws());
     } on Object {
       // Without live captions the call goes on with safe barge-in fallback.
       _live = null;
@@ -343,6 +374,74 @@ class VoiceCallSession {
     _voice = next;
   }
 
+  /// 待机状态变了：待机时小耳朵不再吞 CPU，唤醒瞬间马上回来。
+  ///
+  /// Batch 4 会在这里同时切换 KWS 词集（待机 → 唤醒词；唤醒 → 急停词）。
+  void _standbyChanged(bool standby) {
+    if (_disposed) return;
+    // 待机：198MB 小耳朵不再吃帧，KWS 只听唤醒词；
+    // 唤醒：小耳朵立即回来，KWS 改听急停词。
+    _live?.setPaused(standby);
+    unawaited(_kws?.setMode(standby ? KwsMode.standby : KwsMode.bargeIn) ?? Future<void>.value());
+  }
+
+  /// 起 KWS（Batch 4 §8.3 / §8.4）。
+  ///
+  /// 未下载、初始化失败：安静返回，通话照旧走小耳朵。
+  /// 一句话：KWS 不在的时候，这条路就当不存在。
+  Future<void> _startKws() async {
+    if (_disposed || _kws != null) return;
+    final state = _container.read(kwsProvider);
+    if (!state.installed) {
+      // 没安装就不去碰它：下一通通话再看一次。
+      if (state.phase == KwsPhase.loading) unawaited(_container.read(kwsProvider.notifier).refresh());
+      return;
+    }
+    final dir = await _container.read(kwsProvider.notifier).modelDir();
+    if (dir == null || _disposed) return;
+    // 把选中的词写成 keywords.txt：一直只听唤醒词，急停词是固定的 8 个。
+    await _writeKeywords(dir);
+    if (_disposed) return;
+    final kws = StreamingKws(
+      modelDir: dir,
+      onHit: (hit) {
+        if (_disposed || _call.phase == CallPhase.ended) return;
+        if (hit.mode == KwsMode.standby) {
+          unawaited(_call.kwsWakeWord(hit.pcm));
+        } else if (hit.mode == KwsMode.bargeIn) {
+          unawaited(_call.kwsBargeIn(keyword: hit.keyword, pcm: hit.pcm));
+        }
+      },
+    );
+    final ok = await kws.start();
+    if (!ok || _disposed) {
+      await kws.stop();
+      return;
+    }
+    _kws = kws;
+    // 两套词告知它：命中后要按当前模式核对归属。
+    kws.setWordSets(
+      wakeWords: _call.tuning.wakeWords,
+      stopWords: stopKeywords.map((keyword) => keyword.text),
+    );
+    unawaited(kws.setMode(_call.standby ? KwsMode.standby : KwsMode.bargeIn));
+    // 与 LiveWords 共享同一条帧流：绝不开第二个录音机。
+    _kwsFrames = kws.attach(_container.read(streamingPcmCaptureProvider).frames);
+    unawaited(const DiagnosticsChannel().recordVoiceStage('kws_ready'));
+  }
+
+  /// 把唤醒词写成 KWS 能读的 keywords.txt。
+  ///
+  /// 翻不出音素的词（日文假名等）不写：它们照样可用，只是走
+  /// 「声纹 + 大耳朵复核」那条路。
+  Future<void> _writeKeywords(String dir) async {
+    final wakes = _call.tuning.wakeWords;
+    final buffer = StringBuffer(compileKeywords(wakes));
+    buffer.write(compileKeywords(stopKeywords.map((k) => k.text)));
+    final file = File('$dir/keywords.txt');
+    await file.writeAsString(buffer.toString(), flush: true);
+  }
+
   void _changed() {
     final phase = _call.phase;
     if (phase == _shown) return;
@@ -376,6 +475,11 @@ class VoiceCallSession {
     final live = _live;
     _live = null;
     if (live != null) unawaited(live.stop());
+    unawaited(_kwsFrames?.cancel() ?? Future<void>.value());
+    _kwsFrames = null;
+    final kws = _kws;
+    _kws = null;
+    if (kws != null) unawaited(kws.stop());
     _scene.dispose();
     _call
       ..removeListener(_changed)

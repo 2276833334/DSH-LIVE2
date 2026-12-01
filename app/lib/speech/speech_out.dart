@@ -148,7 +148,7 @@ final _firstPause = RegExp(r'[，、：；]|[,:](?=\s)');
 /// the first one short (to start soon: it may end at a comma once it has
 /// [first] characters), later ones grouped up to [target].
 class SpeechChunker {
-  SpeechChunker({this.first = 8, this.target = 120, this.max = 300});
+  SpeechChunker({this.first = 8, this.target = 70, this.max = 300});
 
   final int first;
   final int target;

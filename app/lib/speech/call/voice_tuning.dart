@@ -40,24 +40,24 @@ class CallPauseTuning {
   static const quick = CallPauseTuning(
     'quick',
     done: Duration(milliseconds: 200),
-    force: Duration(milliseconds: 3000),
-    hangover: Duration(milliseconds: 700),
+    force: Duration(milliseconds: 1200),
+    hangover: Duration(milliseconds: 650),
   );
 
   /// 正常: the default.
   static const normal = CallPauseTuning(
     'normal',
     done: Duration(milliseconds: 600),
-    force: Duration(milliseconds: 3500),
-    hangover: Duration(milliseconds: 1000),
+    force: Duration(milliseconds: 1600),
+    hangover: Duration(milliseconds: 950),
   );
 
   /// 耐心.
   static const patient = CallPauseTuning(
     'patient',
     done: Duration(milliseconds: 1200),
-    force: Duration(milliseconds: 5000),
-    hangover: Duration(milliseconds: 1600),
+    force: Duration(milliseconds: 2600),
+    hangover: Duration(milliseconds: 1400),
   );
 }
 
@@ -99,7 +99,6 @@ class VoiceTuning {
   const VoiceTuning({
     this.enabled = false,
     this.fastSlowGate = false,
-    this.idleFarFieldGuard = false,
     this.voiceprintGuard = false,
     this.confirmAfter = const Duration(milliseconds: 1600),
     this.liveRunes = 4,
@@ -110,6 +109,9 @@ class VoiceTuning {
     this.cancelTask = _cancelTaskWords,
     this.pauses = const [CallPauseTuning.quick, CallPauseTuning.normal, CallPauseTuning.patient],
     this.duckedVolume = 0.25,
+    this.wakeWords = const ['搭档', 'ライバル'],
+    this.wakeReplyText = '在呢',
+    this.autoStandbySeconds = 30,
   });
 
   /// Whether the call consumes the values below. Off: [active] answers the
@@ -120,9 +122,6 @@ class VoiceTuning {
   /// - Fast channel (live captions): only explicit emergency stop / hush / active-task cancel stops playback.
   /// - Slow channel (DeepSeek): full utterance is judged against context before cutting in.
   final bool fastSlowGate;
-
-  /// Scheme B: when idle/listening, far-field quiet utterances are also vetted by the slow-channel judge.
-  final bool idleFarFieldGuard;
 
   /// On-device owner voiceprint verification to filter bystander speech.
   final bool voiceprintGuard;
@@ -157,6 +156,15 @@ class VoiceTuning {
   /// How far her voice is turned down while the person is over it (the native
   /// stream's 0.25). Baseline metadata: the ducking stays native.
   final double duckedVolume;
+
+  /// 唤醒词（Batch 3 §7.1）：待机时只有这些词能把她叫醒。中英日都行。
+  final List<String> wakeWords;
+
+  /// 被唤醒时说的那一句。
+  final String wakeReplyText;
+
+  /// 安静多久自动进待机；0 表示不自动待机。
+  final int autoStandbySeconds;
 
   /// What a call judges by: this tuning when it is on, phase 2's defaults when
   /// it is off (so a custom value in an off tuning changes nothing).

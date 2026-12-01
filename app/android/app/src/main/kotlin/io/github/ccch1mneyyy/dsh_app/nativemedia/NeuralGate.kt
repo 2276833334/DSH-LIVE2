@@ -106,7 +106,8 @@ class NeuralGate(
                 }
             } else {
                 // A later check may take it back (a short pause looks finished more often than a long one).
-                done = prediction.probability >= END_THRESHOLD
+                // 闭嘴满 1 秒后阈值平滑降到 0.30：句尾已经安静够久，不再死等下一次判决。
+                done = prediction.probability >= endThreshold(quietSamples)
             }
         }
         // A short pause mid-sentence often looks finished: the model is believed
@@ -136,6 +137,21 @@ class NeuralGate(
     }
 
     private fun samples(ms: Int) = RATE / 1000 * ms
+
+    /**
+     * 判决阈值：平常 0.50；闭嘴满 [LOWERED_AFTER_MS] 后平滑降到 0.30。
+     *
+     * 为什么：安静过 1 秒还没等到「说完」的信号时，等下去的只有 forceMs 的硬切，
+     * 每次切句都白白多等一截。句尾的模型概率本来就会随安静时长上升，1 秒之后把门槛
+     * 降下来，接话更快，同时不改变 1 秒内的判断（那里仍按 0.50 认「说完」）。
+     */
+    private fun endThreshold(quiet: Int): Float {
+        val from = samples(LOWERED_AFTER_MS)
+        if (quiet < from) return END_THRESHOLD
+        val span = samples(LOWERING_SPAN_MS)
+        val progress = ((quiet - from).toFloat() / span).coerceIn(0f, 1f)
+        return END_THRESHOLD + (LOWERED_END_THRESHOLD - END_THRESHOLD) * progress
+    }
 
     private fun append(frame: ShortArray) {
         for (sample in frame) {
@@ -189,6 +205,11 @@ class NeuralGate(
         const val PLAY_THRESHOLD = 0.60f
         const val PLAY_NO_AEC_THRESHOLD = 0.78f
         private const val END_THRESHOLD = 0.5f
+        private const val LOWERED_END_THRESHOLD = 0.30f
+        /** 闭嘴满这么久之后，判决阈值开始往下走。 */
+        const val LOWERED_AFTER_MS = 1000
+        /** 从 0.50 走到 0.30 用的时间（平滑，不是一步跳）。 */
+        private const val LOWERING_SPAN_MS = 400
         private const val START_SAMPLES = RATE * 120 / 1000
         private const val PLAY_START_SAMPLES = RATE * 140 / 1000
         private const val CHECK_SAMPLES = RATE * 200 / 1000

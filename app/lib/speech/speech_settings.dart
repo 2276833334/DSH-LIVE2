@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../companion/companion_voice_source.dart';
 import '../secrets/secure_storage.dart';
 import '../state/android_features.dart';
+import '../voice/speaker_voiceprint.dart' show VoiceprintSensitivity;
 import 'speech_audio.dart';
 
 const speechVoiceKeys = VoiceSettingsKeys(
@@ -162,10 +163,25 @@ class CallSettings {
     this.visual = CallVisual.glass,
     this.pause = CallPause.normal,
     this.phase3Realtime = false,
-    this.idleFarFieldGuard = true,
     this.voiceprintGuard = true,
+    this.voiceprintSensitivity = VoiceprintSensitivity.balanced,
     this.acousticCapture = false,
+    this.wakeWords = defaultWakeWords,
+    this.wakeReplyText = defaultWakeReply,
+    this.autoStandbySeconds = 30,
   });
+
+  /// 默认唤醒词（Batch 3 §7.1）：中文与日文各一个。
+  static const defaultWakeWords = <String>['搭档', 'ライバル'];
+
+  /// 被唤醒时的回应。
+  static const defaultWakeReply = '在呢';
+
+  /// 自动待机的候选时长（秒）；0 表示关闭自动待机。
+  static const autoStandbyChoices = <int>[0, 15, 30, 60];
+
+  /// 唤醒词最多几个。
+  static const maxWakeWords = 8;
 
   /// Speaking over her stops her (else what is said while she talks is ignored).
   final bool bargeIn;
@@ -196,14 +212,25 @@ class CallSettings {
   /// way.
   final bool phase3Realtime;
 
-  /// Scheme B: when AI is idle/listening, far-field quiet speech is vetted by DeepSeek.
-  final bool idleFarFieldGuard;
-
   /// On-device owner voiceprint verification to filter bystander speech.
   final bool voiceprintGuard;
 
+  /// 声纹灵敏度（Batch 2 §6.2）：宽松 / 适中 / 严格。默认适中。
+  /// 只影响本地比对的阈值，不改已录样本；换档对下一句立即生效。
+  final VoiceprintSensitivity voiceprintSensitivity;
+
   /// Opt-in debug hook: save captured WAV utterances and JSONL metadata locally.
   final bool acousticCapture;
+
+  /// 唤醒词（Batch 3 §7.1）：待机时只有念它们才会唤醒，中英日都行。
+  /// 已去重、已去空、最多 [maxWakeWords] 个。
+  final List<String> wakeWords;
+
+  /// 被唤醒时说的一句（默认「在呢」）。
+  final String wakeReplyText;
+
+  /// 安静多久自动进待机；0 表示不自动待机。
+  final int autoStandbySeconds;
 
   CallSettings copyWith({
     bool? bargeIn,
@@ -215,9 +242,12 @@ class CallSettings {
     CallVisual? visual,
     CallPause? pause,
     bool? phase3Realtime,
-    bool? idleFarFieldGuard,
     bool? voiceprintGuard,
+    VoiceprintSensitivity? voiceprintSensitivity,
     bool? acousticCapture,
+    List<String>? wakeWords,
+    String? wakeReplyText,
+    int? autoStandbySeconds,
   }) => CallSettings(
     bargeIn: bargeIn ?? this.bargeIn,
     spoken: spoken ?? this.spoken,
@@ -228,9 +258,12 @@ class CallSettings {
     visual: visual ?? this.visual,
     pause: pause ?? this.pause,
     phase3Realtime: phase3Realtime ?? this.phase3Realtime,
-    idleFarFieldGuard: idleFarFieldGuard ?? this.idleFarFieldGuard,
     voiceprintGuard: voiceprintGuard ?? this.voiceprintGuard,
+    voiceprintSensitivity: voiceprintSensitivity ?? this.voiceprintSensitivity,
     acousticCapture: acousticCapture ?? this.acousticCapture,
+    wakeWords: wakeWords ?? this.wakeWords,
+    wakeReplyText: wakeReplyText ?? this.wakeReplyText,
+    autoStandbySeconds: autoStandbySeconds ?? this.autoStandbySeconds,
   );
 }
 
@@ -262,9 +295,21 @@ class CallSettingsController extends Notifier<CallSettings> {
         // Only true when the saved settings say so: absent or unreadable is off,
         // which is phase 2's call.
         phase3Realtime: json['phase3Realtime'] == true,
-        idleFarFieldGuard: json['idleFarFieldGuard'] != false,
+        // An old file's idleFarFieldGuard is read and ignored: the switch is gone.
         voiceprintGuard: json['voiceprintGuard'] != false,
+        voiceprintSensitivity:
+            VoiceprintSensitivity.values.asNameMap()[json['voiceprintSensitivity']] ??
+            VoiceprintSensitivity.balanced,
         acousticCapture: json['acousticCapture'] == true,
+        wakeWords: _readWakeWords(json['wakeWords']),
+        wakeReplyText: switch (json['wakeReplyText']) {
+          final String text when text.trim().isNotEmpty => text.trim(),
+          _ => CallSettings.defaultWakeReply,
+        },
+        autoStandbySeconds: switch (json['autoStandbySeconds']) {
+          final int seconds when CallSettings.autoStandbyChoices.contains(seconds) => seconds,
+          _ => 30,
+        },
       );
     } on Object {
       // Defaults for this run: 三期 off among them.
@@ -306,12 +351,40 @@ class CallSettingsController extends Notifier<CallSettings> {
         'visual': next.visual.name,
         'pause': next.pause.name,
         'phase3Realtime': next.phase3Realtime,
-        'idleFarFieldGuard': next.idleFarFieldGuard,
         'voiceprintGuard': next.voiceprintGuard,
+        'voiceprintSensitivity': next.voiceprintSensitivity.name,
         'acousticCapture': next.acousticCapture,
+        'wakeWords': next.wakeWords,
+        'wakeReplyText': next.wakeReplyText,
+        'autoStandbySeconds': next.autoStandbySeconds,
       }),
     );
   }
+}
+
+/// 清洗一组唤醒词：去空白、去重（不分大小写）、最多 [CallSettings.maxWakeWords] 个。
+///
+/// 为什么要在这里清：这组词会被拿去做正文前缀匹配与（Batch 4）
+/// 关键词编译，一个空串或一个重复项都会变成一条永远命中或永远命中两次的规则。
+List<String> normalizeWakeWords(Iterable<String> words) {
+  final seen = <String>{};
+  final out = <String>[];
+  for (final word in words) {
+    final trimmed = word.trim();
+    if (trimmed.isEmpty) continue;
+    final key = trimmed.toLowerCase();
+    if (!seen.add(key)) continue;
+    out.add(trimmed);
+    if (out.length >= CallSettings.maxWakeWords) break;
+  }
+  return List.unmodifiable(out);
+}
+
+/// 从存盘的 JSON 读唤醒词；没有或清洗后为空时用默认的两个。
+List<String> _readWakeWords(Object? raw) {
+  if (raw is! List) return CallSettings.defaultWakeWords;
+  final words = normalizeWakeWords([for (final item in raw) if (item is String) item]);
+  return words.isEmpty ? CallSettings.defaultWakeWords : words;
 }
 
 final callSettingsProvider = NotifierProvider<CallSettingsController, CallSettings>(CallSettingsController.new);

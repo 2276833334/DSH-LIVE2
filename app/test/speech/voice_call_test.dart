@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dsh_app/speech/call/browser_call_task.dart';
 import 'package:dsh_app/speech/call/voice_call.dart';
 import 'package:dsh_app/speech/call/voice_tuning.dart';
+import 'package:dsh_app/speech/call/voice_turn_judge.dart';
 import 'package:dsh_app/speech/deepseek_speech.dart';
 import 'package:dsh_app/speech/speech_audio.dart';
 import 'package:dsh_app/speech/speech_out.dart';
@@ -616,16 +617,22 @@ void main() {
     rig.call.hangUp();
   });
 
-  test('live words show while the person speaks, and stand in until the recognizer answers', () async {
+  test('风格 A 字幕：说话中不显小耳朵草稿，大耳朵一回来立刻上屏干净字幕', () async {
     final rig = _Rig();
     await rig.call.start();
     rig.audio.emit(const SpeechStart(over: false));
+    // 小耳朵边听边出的草稿不上屏：屏幕只显波形与状态文案。
+    rig.call.live('今天');
+    expect(rig.call.heard, isEmpty);
     rig.call.live('今天天气');
-    expect(rig.call.heard, '今天天气');
-    rig.call.live('今天天气怎么样');
+    expect(rig.call.heard, isEmpty, reason: '说话中不跳草稿字');
+
+    // 整句到了也不用草稿占位：等大耳朵的干净结果。
+    rig.cloud.text = '今天天气怎么样';
     rig.audio.emit(Utterance(_Rig.second, const Duration(seconds: 1)));
-    expect(rig.call.heard, '今天天气怎么样');
+    expect(rig.call.heard, isEmpty, reason: '识别还没回来，屏幕不抢跑');
     await pumpEventQueue();
+    expect(rig.call.heard, '今天天气怎么样');
     expect(rig.conversation.sent.single, endsWith('今天天气怎么样'));
   });
 
@@ -2100,6 +2107,299 @@ void main() {
     });
 
   });
+
+  // ── Batch 1 §5.3 / §5.4：语音指挥挂断、拼句缓冲、思考期补话合流 ──────────────
+
+  // ── 通话层：手机操控权限完全跟随 DSH-LIVE 的设置 ──────────────────────────
+
+  group('手机操控权限跟随设置，语音侧不再写死硬拦截', () {
+    test('登录 / 付款 / 下载这类句子照常进浏览器任务分支，交手机操控把关', () async {
+      // 不带判官：这里验的是词层不再拦，不是纠错。
+      final rig = _MergeRig();
+      await rig.call.start();
+
+      // 这句里有「登录」与「下载」，以前在语音这一层会被直接打回普通聊天。
+      const said = '用浏览器查官网价格，顺便看看登录后的订单';
+      rig.cloud.text = said;
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      // 原话上屏、原话发出去：语音这一层没有因为「登录」把它打回。
+      expect(rig.call.heard, said);
+      expect(rig.conversation.sent.last, endsWith(said));
+      rig.call.hangUp();
+    });
+
+    test('明确否定词仍然不进任务：那是用户的明确意愿，不是权限问题', () async {
+      // 语音层只保留这一道：用户明说不要用浏览器时，就不当浏览器任务。
+      expect(isRefusedBrowserTaskText('别打开夸克'), isTrue);
+      expect(isRefusedBrowserTaskText('不要用浏览器'), isTrue);
+      expect(isRefusedBrowserTaskText('帮我登录后看订单'), isFalse);
+      expect(isRefusedBrowserTaskText('打开夸克下载营业时间表格'), isFalse);
+    });
+  });
+
+  group('Batch 1 语音指挥挂断（HANGUP）', () {
+    /// A call whose slow channel answers with [action].
+    _HangupRig hangupRig({
+      VoiceJudgeAction action = VoiceJudgeAction.hangup,
+      String goodbye = '好的，先挂啦',
+      Duration timeout = const Duration(milliseconds: 2500),
+    }) => _HangupRig(action: action, goodbye: goodbye, timeout: timeout);
+
+    test('HANGUP：先播告别，播完自动挂断', () async {
+      final rig = hangupRig();
+      await rig.call.start();
+      await rig.say('先挂了拜拜');
+
+      expect(rig.call.turns.last.you, '先挂了拜拜');
+      expect(rig.outs, hasLength(1), reason: '告别用的是新的一句播音');
+      expect(rig.outs.single.added, ['好的，先挂啦']);
+      expect(rig.outs.single.finished, isTrue);
+      expect(rig.call.phase, CallPhase.speaking);
+      expect(rig.call.ended, isNull, reason: '告别还没播完，不能先挂');
+
+      rig.outs.single.emit(const SpeechOutStarted());
+      rig.outs.single.emit(const SpeechOutDone());
+      await pumpEventQueue();
+      expect(rig.call.phase, CallPhase.ended);
+      expect(rig.call.ended, CallEnd.hungUp);
+    });
+
+    test('HANGUP：告别迟迟播不完，兜底时限一到照样挂断', () async {
+      // 生产值是 2.5 秒；这里按构造参数缩短，验的是「到点必挂」这件事本身。
+      final rig = hangupRig(timeout: const Duration(milliseconds: 300));
+      await rig.call.start();
+      await rig.say('帮我挂了');
+      expect(rig.call.ended, isNull);
+      expect(rig.outs, hasLength(1));
+
+      // 播音开始却永远不结束：到点也得挂。
+      rig.outs.single.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+      expect(rig.call.ended, isNull, reason: '时限还没到');
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await pumpEventQueue();
+      expect(rig.call.phase, CallPhase.ended);
+      expect(rig.call.ended, CallEnd.hungUp);
+    });
+
+    test('HANGUP：告别压根没播（失败）也照样挂断', () async {
+      final rig = hangupRig();
+      await rig.call.start();
+      await rig.say('结束通话');
+      rig.outs.single.emit(const SpeechOutFailed('voice'));
+      await pumpEventQueue();
+      expect(rig.call.ended, CallEnd.hungUp);
+    });
+
+    test('TALK 不会挂断：只有 HANGUP 才结束通话', () async {
+      final rig = hangupRig(action: VoiceJudgeAction.talk);
+      await rig.call.start();
+      await rig.say('先挂了拜拜');
+      expect(rig.call.ended, isNull);
+      expect(rig.conversation.sent.last, endsWith('先挂了拜拜'));
+      rig.call.hangUp();
+    });
+
+    test('「明天见」这类普通告别不是 HANGUP：解析仍是 TALK', () {
+      expect(parseVoiceJudgeAction('{"action":"HANGUP"}', hasActiveTask: false), VoiceJudgeAction.hangup);
+      expect(parseVoiceJudgeAction('HANG_UP', hasActiveTask: false), VoiceJudgeAction.hangup);
+      expect(parseVoiceJudgeAction('TALK', hasActiveTask: false), VoiceJudgeAction.talk);
+      expect(parseVoiceJudgeAction('IGNORE', hasActiveTask: false), VoiceJudgeAction.ignore);
+    });
+  });
+
+  group('Batch 1 拼句缓冲（识别/裁判期不丢前半句）', () {
+    test('第一句还在识别，人又开口：两句合成一句发送，前半句不丢', () async {
+      final rig = _MergeRig();
+      await rig.call.start();
+
+      // 两句各自压在自己的门后：第一句先开始，两句都还没回。
+      final first = Completer<void>();
+      final second = Completer<void>();
+      rig.cloud.gates.addAll([first.future, second.future]);
+      rig.cloud.texts.addAll(['明天天气怎么样', '要不要带伞']);
+
+      rig.cloud.text = '明天天气怎么样';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+      expect(rig.call.phase, CallPhase.thinking);
+
+      rig.cloud.text = '要不要带伞';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      // 第一句先回，但后面还有一句在认：它的文字先存着，不发出去。
+      first.complete();
+      await pumpEventQueue();
+      expect(rig.conversation.sent, isEmpty, reason: '前半句不能单独发，也不能丢');
+
+      // 第二句回来：两半句拼成一句发出。
+      second.complete();
+      await pumpEventQueue();
+      expect(rig.conversation.sent, hasLength(1), reason: '只发拼好的那一句');
+      expect(rig.conversation.sent.single, endsWith('明天天气怎么样，要不要带伞'));
+      rig.call.hangUp();
+    });
+
+    test('两句之间隔太久（超过 3 秒窗口）：前半句作废，只发新的一句', () async {
+      final rig = _MergeRig();
+      await rig.call.start();
+
+      final gate = Completer<void>();
+      rig.cloud.wait = gate.future;
+      rig.cloud.text = '明天天气怎么样';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      rig.cloud.wait = null;
+      rig.cloud.text = '要不要带伞';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      // 窗口过了才把第一句交出来：它接不上了。
+      await Future<void>.delayed(const Duration(milliseconds: 3100));
+      gate.complete();
+      await pumpEventQueue();
+      expect(rig.conversation.sent.single, endsWith('要不要带伞'));
+      expect(rig.conversation.sent.single, isNot(contains('明天天气怎么样')));
+      rig.call.hangUp();
+    });
+  });
+
+  // ── 第 1 轮审查修复：字幕同步与合流竞态 ──────────────────────────────
+
+  group('审查修复：_heard 与合流时序', () {
+    test('大耳朵先上屏；Flash 回来就在原地覆盖，不产生第二句', () async {
+      // Flash 被压着不回：这时屏幕上就该是大耳朵的原词。
+      final gate = Completer<void>();
+      final rig = _MergeRig(judge: true, judgeGate: gate.future);
+      await rig.call.start();
+      rig.cloud.text = '吴当然已经打开了';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      expect(rig.call.heard, '吴当然已经打开了', reason: '不等 Flash，先上屏');
+
+      // Flash 回来：原地覆盖，只有这一句。
+      gate.complete();
+      await pumpEventQueue();
+      expect(rig.call.heard, '无障碍已经打开了');
+      expect(rig.call.turns, hasLength(1));
+      expect(rig.call.turns.single.you, '无障碍已经打开了');
+      rig.call.hangUp();
+    });
+
+    test('对手机说的一句话：任务入口也同步更新 call.heard', () async {
+      final rig = _MergeRig(task: true);
+      await rig.call.start();
+      rig.cloud.text = '用夸克查一下明天天气';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+
+      expect(rig.call.heard, '用夸克查一下明天天气', reason: '手机任务那句也要上屏');
+      expect(rig.call.turns.last.you, '用夸克查一下明天天气');
+      rig.call.hangUp();
+    });
+
+    test('HUSH 路径同样把这句话写进 call.heard', () async {
+      final rig = _MergeRig();
+      await rig.call.start();
+      rig.cloud.text = '讲个故事';
+      rig.audio.emit(const SpeechStart(over: false));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+      rig.conversation.reply('从前有座山。', done: false);
+      await pumpEventQueue();
+      rig.outs.last.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+
+      rig.cloud.text = '别念了';
+      rig.audio.emit(const SpeechStart(over: true));
+      rig.audio.emit(Utterance(_MergeRig.wav, const Duration(seconds: 1)));
+      await pumpEventQueue();
+      expect(rig.call.heard, '别念了', reason: '停在播报的这一句也要看得见');
+      expect(rig.outs.last.stopped, isTrue);
+      rig.call.hangUp();
+    });
+
+    test('合流：先取消旧轮再重发，顺序不颠倒', () async {
+      final rig = _MergeRig(order: true);
+      await rig.call.start();
+      await rig.say('帮我查一下明天的安排');
+      expect(rig.call.phase, CallPhase.thinking);
+
+      await rig.say('顺便看看后天');
+      // 记录的是「interrupt 之后才 send」：第 2 次 send 之前 interrupts 已经是 1。
+      expect((rig.conversation as _OrderedConversation).order, ['send1', 'interrupt', 'send2']);
+      expect(rig.conversation.sent.last, endsWith('帮我查一下明天的安排，顺便看看后天'));
+      rig.call.hangUp();
+    });
+  });
+
+  group('Batch 1 思考期补话合流', () {
+    Future<_MergeRig> thinking() async {
+      final rig = _MergeRig();
+      await rig.call.start();
+      await rig.say('帮我查一下明天的安排');
+      expect(rig.call.phase, CallPhase.thinking);
+      expect(rig.conversation.sent, hasLength(1));
+      return rig;
+    }
+
+    test('她还没张嘴就补一句：取消旧轮，两句拼成一句重发', () async {
+      final rig = await thinking();
+      await rig.say('顺便看看后天');
+      expect(rig.conversation.interrupts, 1, reason: '旧的还没出声的轮次要取消');
+      expect(rig.conversation.sent, hasLength(2));
+      expect(rig.conversation.sent.last, endsWith('帮我查一下明天的安排，顺便看看后天'));
+      expect(rig.call.turns.last.you, '帮我查一下明天的安排，顺便看看后天', reason: '历史里只留完整的一句');
+      rig.call.hangUp();
+    });
+
+    test('她已经开口了就不合流：那是新的一轮', () async {
+      final rig = await thinking();
+      // 这一轮已经开始读了：已经张嘴，后面这句不能当补话并进去。
+      rig.conversation.reply('明天有三个会。', done: true);
+      rig.outs.single.emit(const SpeechOutStarted());
+      await pumpEventQueue();
+      expect(rig.call.phase, CallPhase.speaking);
+      final before = rig.conversation.interrupts;
+
+      await rig.say('顺便看看后天');
+      expect(rig.conversation.sent.last, endsWith('顺便看看后天'));
+      expect(rig.conversation.sent.length, 2);
+      // 这一次的 interrupt 是插话打断，不是合流：合流不会发生。
+      expect(rig.conversation.interrupts - before, lessThanOrEqualTo(1));
+      expect(rig.call.turns.last.you, '顺便看看后天');
+      rig.call.hangUp();
+    });
+
+    test('合流最多 3 次：第 4 句不再并进去', () async {
+      final rig = await thinking();
+      for (var i = 0; i < 5; i++) {
+        await rig.say('补第$i句');
+      }
+      // 首发 1 次 + 合流 3 次 = 4 次发送；后面两句各自是新的一轮。
+      expect(rig.conversation.sent.length, 6);
+      expect(rig.conversation.interrupts, 3, reason: '只有合流才取消旧轮');
+      expect(rig.conversation.sent[3], contains('补第2句'), reason: '第 3 次合流仍然成立');
+      expect(rig.conversation.sent[3], contains('补第1句'));
+      // 第 4、5 句不再并进去：它们各自以自己的话发出。
+      expect(rig.conversation.sent[4], '补第3句');
+      expect(rig.conversation.sent[5], '补第4句');
+      rig.call.hangUp();
+    });
+  });
+
 }
 
 /// 四期 P4-BUG-01: the phone's side of `dsh/speech` for one test — what was sent
@@ -2107,6 +2407,163 @@ void main() {
 /// start is modelled as SpeechPlugin.startCall does it: the permission check,
 /// then `resetCall()`, then this call's own choice, before any capture; a start
 /// that fails on the way out resets again. `callStop` (endCall) resets too.
+/// Batch 1 §5.3：慢通道给出指定动作（默认 HANGUP）的通话。
+class _HangupRig {
+  _HangupRig({
+    required VoiceJudgeAction action,
+    required String goodbye,
+    required Duration timeout,
+  }) {
+    call = VoiceCallController(
+      audio: audio,
+      conversation: conversation,
+      recognizer: () async => cloud,
+      voice: () {
+        final out = FakeOut();
+        outs.add(out);
+        return out;
+      },
+      choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.quick),
+      confirmAfter: const Duration(milliseconds: 60),
+      cueAfter: const Duration(milliseconds: 40),
+      tuning: const VoiceTuning(fastSlowGate: true),
+      turnJudge: (_) async => VoiceJudgeResult(action: action, source: 'fake', raw: action.name),
+      hangupGoodbye: goodbye,
+      hangupGoodbyeTimeout: timeout,
+    );
+  }
+
+  final audio = FakeAudio();
+  final cloud = FakeCloud();
+  final conversation = FakeConversation();
+  final outs = <FakeOut>[];
+  late final VoiceCallController call;
+
+  static final wav = Uint8List(44 + 32000);
+
+  Future<void> say(String text) async {
+    cloud.text = text;
+    audio.emit(const SpeechStart(over: false));
+    audio.emit(Utterance(wav, const Duration(seconds: 1)));
+    await pumpEventQueue();
+  }
+}
+
+/// Batch 1 §5.4：拼句缓冲与思考期合流用的一台通话。
+class _MergeRig {
+  _MergeRig({bool judge = false, bool order = false, bool task = false, Future<void>? judgeGate}) {
+    final conv = order
+        ? _OrderedConversation()
+        : task
+        ? _TaskFilterConversation()
+        : _ObservableConversation();
+    conversation = conv;
+    call = VoiceCallController(
+      audio: audio,
+      conversation: conversation,
+      recognizer: () async => cloud,
+      voice: () {
+        final out = FakeOut();
+        outs.add(out);
+        return out;
+      },
+      choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.quick),
+      confirmAfter: const Duration(milliseconds: 60),
+      cueAfter: const Duration(milliseconds: 40),
+      tuning: VoiceTuning(fastSlowGate: judge || task),
+      turnJudge: (judge || task) ? _judge(judge: judge, gate: judgeGate) : null,
+    );
+  }
+
+  /// [judge] 为真时按「同音纠错」答 TALK，否则按「浏览器任务」答。
+  /// [gate] 非空则先把答案压住，用来验证大耳朵先上屏。
+  static VoiceTurnJudge _judge({required bool judge, Future<void>? gate}) {
+    const talk = VoiceJudgeResult(
+      action: VoiceJudgeAction.talk,
+      source: 'fake',
+      correctedText: '无障碍已经打开了',
+    );
+    const browser = VoiceJudgeResult(
+      action: VoiceJudgeAction.browserTask,
+      source: 'fake',
+      correctedText: '用夸克查一下明天天气',
+      browserApp: '夸克',
+    );
+    return (ctx) async {
+      if (gate != null) await gate;
+      return judge ? talk : browser;
+    };
+  }
+
+  final audio = FakeAudio();
+  final cloud = FakeCloud();
+  late final _ObservableConversation conversation;
+  final outs = <FakeOut>[];
+  late final VoiceCallController call;
+
+  static final wav = Uint8List(44 + 32000);
+
+  Future<void> say(String text) async {
+    cloud.text = text;
+    audio.emit(const SpeechStart(over: false));
+    audio.emit(Utterance(wav, const Duration(seconds: 1)));
+    await pumpEventQueue();
+  }
+}
+
+/// The bits every rig conversation here shares: what was sent, how often it was
+/// interrupted, and whether a reply was ever fed back.
+class _ObservableConversation extends FakeConversation {}
+
+/// Records the order of sends and interrupts, so the merge's "interrupt first,
+/// then send" can be checked.
+class _OrderedConversation extends _ObservableConversation {
+  final order = <String>[];
+  int _sends = 0;
+
+  @override
+  Future<bool> send(String text) async {
+    _sends++;
+    order.add('send$_sends');
+    return super.send(text);
+  }
+
+  @override
+  Future<void> interrupt() async {
+    order.add('interrupt');
+    return super.interrupt();
+  }
+}
+
+/// A conversation that also follows one phone task.
+class _TaskFilterConversation extends _ObservableConversation implements CallTaskSource, CallTaskRunner {
+  final asked = <String>[];
+
+  @override
+  CallTaskRunner get tasks => this;
+
+  @override
+  bool handles(String text) => text.contains('夸克');
+
+  @override
+  Future<String?> take(String text) async {
+    asked.add(text);
+    return '正在查';
+  }
+
+  @override
+  Stream<String> get announcements => const Stream<String>.empty();
+
+  @override
+  bool get cancelling => false;
+
+  @override
+  String? get status => null;
+
+  @override
+  void dispose() {}
+}
+
 class _Phone {
   final sent = <MethodCall>[];
   final starts = <Map<Object?, Object?>>[];

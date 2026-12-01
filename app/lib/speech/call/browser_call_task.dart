@@ -206,16 +206,9 @@ const _reads = [
   'read', 'lookup', 'look up', 'search', 'check', 'find',
 ];
 
-/// Anything with a lock, a form, a payment or a shell behind it is not this
-/// task: it stays ordinary call chat.
-const _refused = [
-  '登录', '登陆', '登入', 'signin', 'login',
-  '提交', '填写', '填表', '表单', '注册', '验证码', '密码', '账号', '帐号',
-  '下单', '购买', '支付', '付款', '转账', '充值', '退款',
-  '下载', '安装', '卸载', '上传', '导入', '导出',
-  '发送', '发消息', '评论', '点赞', '关注', '转发', '删除', '清空', '修改设置',
-  'shell', '命令行', '终端', 'adb', 'root', '权限', '绕过', '破解',
-];
+// 登录、付款、下载、shell 这些不再在语音这一层被确定性地拦截：
+// 它们属于「手机操控」的权限设置、应用名单与确认规则管，
+// 语音侧只管一件事：用户明确说不要用浏览器时就不要当成浏览器任务。
 
 final _noise = RegExp(r'[^\p{L}\p{N} ]', unicode: true);
 
@@ -233,21 +226,26 @@ final class BrowserTaskRequest {
 
   /// Said at once, before anything happens on the phone.
   String get opening {
-    final which = app == null ? '打开浏览器' : '打开$app';
-    return '好，我在手机上$which查一下，只看公开页面。';
+    final which = app == null ? '浏览器' : app!;
+    return '好，我在手机上$which帮你操作一下。';
   }
 
   /// The one prompt this task's own session gets.
+  ///
+  /// 这里不写「只能看公开内容」一类硬限制：能做什么由「手机操控」的权限设置、
+  /// 应用名单与确认规则统一判定，语音这一层只把请求如实转达。
   String get prompt => [
-    '（手机任务）用手机操控完成这句话里的公开页面查询：$ask',
-    '范围只有公开内容：查看、搜索、滚动和读取。',
-    '不要登录、不要提交表单、不要下载、不要用 shell，也不要绕过任何权限。',
-    '要打开应用或操作页面时，照常等我在手机上确认。',
+    '（手机任务）用手机操控完成这句话里的事：$ask',
+    '严格遵循当前手机操控的权限设置、应用名单与确认规则。',
+    '需要打开应用或操作页面时，照常等我在手机上确认。',
   ].join('\n');
 }
 
-/// Returns true when [text] contains any refused security/form/payment/shell
-/// or explicit browser negation keyword.
+/// Returns true only when [text] carries an explicit browser negation
+/// (别打开 / 不要用 / 不用打开 / 别用 / 不要打开).
+///
+/// 这一层不再看登录、付款、下载、shell 这些字眼：它们是「手机操控」设置里
+/// 权限与确认规则的事，语音这一层只负责把用户的请求如实送过去。
 bool isRefusedBrowserTaskText(String text) {
   final plain = _plain(text);
   if (plain.isEmpty) return false;
@@ -255,19 +253,34 @@ bool isRefusedBrowserTaskText(String text) {
   for (final neg in _negations) {
     if (tight.contains(neg)) return true;
   }
-  for (final word in _refused) {
-    if (tight.contains(word) || plain.contains(word)) return true;
-  }
   return false;
 }
 
-final _smartTaskHint = RegExp(
-  r'查一下|帮我查|搜一下|帮我搜|查下|搜下|看看|找一下|打开|浏览器|夸克|跨克|夸客|挂科|快克|营业|开门|关门|门票|金价|价格|多少钱|几点|官网|天气|攻略|地址|导航|播放|放歌|放一首|别谅|别读|别练|继续练|停停|先停',
+
+/// 明确的查询/任务动词与公开页面信息本身：沾到这些词，普通聊天也要送到
+/// 慢通道确认（同音纠错 + 意图分流）。
+final _smartQueryHint = RegExp(
+  r'查一下|帮我查|搜一下|帮我搜|查下|搜下|看看|找一下|打开|浏览器|夸克|跨克|夸客|挂科|快克|营业|开门|关门|门票|金价|价格|多少钱|几点|官网|天气|攻略|地址|导航|播放|放歌|放一首',
 );
+
+/// 纠错信号：这些说法几乎总是同音误识别（别谅了 → 别念了、继续练 → 继续念），
+/// 值得让慢通道顺手改字。
+final _smartCorrectionHint = RegExp(r'别谅|别读|别练|继续练|停停|先停|别念');
+
+/// 语音指挥挂断（Batch 1 §5.3）：明确要求结束通话的话，一定要过慢通道确认，
+/// 免得本地词表把「先挂了」当成普通聊天或漏掉。
+final _hangUpHint = RegExp(
+  r'挂断|挂电话|结束通话|先挂了|挂了|挂吧|收线',
+);
+
 final _activeTaskHint = RegExp(r'[查搜哪进结做停取消算别不关]');
 
 /// Zero-latency local pre-filter deciding whether an idle utterance should go
 /// through the DeepSeek smart router + homophone corrector.
+///
+/// 精准瘦身（Batch 1 §5.3.2）：只沾了热词、没有任何明确的查询 /
+/// 任务 / 挂断 / 纠错信号的普通聊天，不再无脑送去 Flash，省掉唤醒后
+/// 直通的 0.5~0.9 秒。热词只作辅证，不单独触发。
 bool isLikelySmartRouteCandidate(
   String text, {
   required bool hasActiveTask,
@@ -276,14 +289,11 @@ bool isLikelySmartRouteCandidate(
   final plain = _plain(text);
   if (plain.isEmpty) return false;
   final tight = plain.replaceAll(' ', '');
+  if (_hangUpHint.hasMatch(tight)) return true;
   if (hasActiveTask && _activeTaskHint.hasMatch(tight)) return true;
   if (isRefusedBrowserTaskText(text)) return false;
-  if (_smartTaskHint.hasMatch(tight)) return true;
-  for (final term in dynamicHotwords) {
-    final t = term.trim().toLowerCase().replaceAll(' ', '');
-    if (t.length >= 2 && tight.contains(t)) return true;
-  }
-  return false;
+  if (_smartCorrectionHint.hasMatch(tight)) return true;
+  return _smartQueryHint.hasMatch(tight);
 }
 
 /// [text] as a public-page browser task, or null when it is something else.
@@ -297,9 +307,6 @@ BrowserTaskRequest? browserTaskRequest(String text) {
   final tight = plain.replaceAll(' ', '').replaceAll('跨克', '夸克').replaceAll('夸客', '夸克');
   for (final neg in _negations) {
     if (tight.contains(neg)) return null;
-  }
-  for (final word in _refused) {
-    if (tight.contains(word) || plain.contains(word)) return null;
   }
   String? app;
   for (final entry in _browsers.entries) {

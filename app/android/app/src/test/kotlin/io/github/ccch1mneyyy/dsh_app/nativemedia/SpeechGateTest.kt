@@ -8,6 +8,9 @@ import org.junit.Test
 class SpeechGateTest {
     private var now = 0L
 
+    /** Frames of 20 ms needed to reach [ms] (rounded up: 650 ms is 33 frames). */
+    private fun ceilFrames(ms: Int): Int = ((ms + SpeechGate.FRAME_MS - 1) / SpeechGate.FRAME_MS).toInt()
+
     /** Feeds [frames] frames at [db]; the edges they made. */
     private fun SpeechGate.feed(db: Double, frames: Int): List<Edge> =
         (0 until frames).map { consume(db, now).also { now += SpeechGate.FRAME_MS } }.filter { it != Edge.NONE }
@@ -24,20 +27,26 @@ class SpeechGateTest {
         // A short pause inside the sentence does not end it.
         assertEquals(emptyList<Edge>(), g.feed(-62.0, 20))
         assertEquals(emptyList<Edge>(), g.feed(-30.0, 10))
-        // A second of quiet does (适中).
-        assertEquals(emptyList<Edge>(), g.feed(-62.0, 49))
+        // 适中 的 hangover 到了就结束（Batch 1 §5.5: 950 ms）。
+        val normalFrames = ceilFrames(TurnPause.NORMAL.hangoverMs)
+        assertEquals(emptyList<Edge>(), g.feed(-62.0, normalFrames - 1))
         assertEquals(listOf(Edge.END), g.feed(-62.0, 1))
-        assertEquals(TurnPause.NORMAL.hangoverMs.toLong(), g.lastTrailingQuietMs)
+        assertTrue(g.lastTrailingQuietMs >= TurnPause.NORMAL.hangoverMs)
     }
 
     @Test fun quickAndPatientEndSoonerAndLater() {
-        for ((pause, frames) in listOf(TurnPause.QUICK to 35, TurnPause.PATIENT to 80)) {
+        // 快 650 ms 先收，耐心 1400 ms 后收（Batch 1 §5.5 的新档位）。
+        for (pause in listOf(TurnPause.QUICK, TurnPause.PATIENT)) {
+            val frames = ceilFrames(pause.hangoverMs)
             val g = SpeechGate(pause = pause)
             g.feed(-62.0, 100)
             g.feed(-30.0, 10)
             assertEquals(emptyList<Edge>(), g.feed(-62.0, frames - 1))
             assertEquals(listOf(Edge.END), g.feed(-62.0, 1))
+            assertTrue(g.lastTrailingQuietMs >= pause.hangoverMs)
         }
+        assertTrue(TurnPause.QUICK.hangoverMs < TurnPause.NORMAL.hangoverMs)
+        assertTrue(TurnPause.NORMAL.hangoverMs < TurnPause.PATIENT.hangoverMs)
     }
 
     @Test fun theClipsEchoIsHeldToAHigherBar() {
