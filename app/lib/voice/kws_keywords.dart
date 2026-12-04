@@ -75,6 +75,7 @@ const _pinyin = <String, String>{
 /// \u82f1\u6587\u5b57\u6bcd\u4e32\u2192 ARPAbet\uff08\u5e38\u7528\u5524\u9192\u8bcd\u624d\u6709\u5fc5\u8981\uff09\u3002
 const _english = <String, String>{
   'rival': 'R AY1 V AH0 L',
+  'ライバル': 'R AY1 V AH0 L',
   'hello': 'HH AH0 L OW1',
   'hey': 'HH EY1',
 };
@@ -86,6 +87,8 @@ String? compileWord(String word) {
   final trimmed = word.trim();
   if (trimmed.isEmpty) return null;
   final lower = trimmed.toLowerCase();
+  final preset = _english[lower];
+  if (preset != null) return preset;
   // \u82f1\u6587\uff1a\u6574\u4e2a\u8bcd\u5728\u8868\u91cc\u5c31\u7528 ARPAbet\u3002
   if (RegExp(r'^[a-z]+$').hasMatch(lower)) return _english[lower];
   // \u4e2d\u6587\uff1a\u9010\u5b57\u62fc\u51fa\u6765\uff1b\u4e00\u4e2a\u5b57\u7f16\u4e0d\u51fa\u5c31\u6574\u4e2a\u8bf4\u4e0d\u4e86\u3002

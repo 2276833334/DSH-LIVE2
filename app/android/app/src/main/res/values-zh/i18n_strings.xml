@@ -47,17 +47,19 @@
     <string name="live_channel_description">DSH 在干活、等你处理或在操作手机时，显示在状态栏和锁屏上</string>
     <string name="live_chip_phone">操作中</string>
     <string name="live_chip_paused">已暂停</string>
+    <string name="live_phone_pause">暂停</string>
+    <string name="live_phone_resume">继续</string>
     <!-- overlay -->
     <string name="overlay_allow_once">允许一次</string>
     <string name="overlay_allow_round">本轮允许</string>
     <string name="overlay_this_app">这个应用</string>
-    <string name="overlay_confirm_title">DSH 请你确认</string>
-    <string name="overlay_open_app">DSH 想操作「%1$s」</string>
+    <string name="overlay_confirm_title">DSH-LIVE 请你确认</string>
+    <string name="overlay_open_app">DSH-LIVE 想操作「%1$s」</string>
     <string name="overlay_decline">取消</string>
     <string name="overlay_stop">停止</string>
     <string name="overlay_handoff_phone">需要你来操作手机</string>
     <string name="overlay_continue">继续</string>
-    <string name="overlay_public_approval">DSH 等你确认</string>
+    <string name="overlay_public_approval">DSH-LIVE 等你确认</string>
     <string name="overlay_channel">手机操控确认</string>
     <string name="overlay_channel_description">DSH 操作手机时请你确认的提示（允许一次 / 本轮允许 / 取消）</string>
     <string name="overlay_stopped">已停止</string>
@@ -69,7 +71,7 @@
     <string name="overlay_send">发送</string>
     <string name="overlay_steer_sent">已发给 DSH：%1$s</string>
     <string name="overlay_first_app">首次操作「%1$s」</string>
-    <string name="overlay_action_title">DSH 想做这件事</string>
+    <string name="overlay_action_title">DSH-LIVE 想做这件事</string>
     <string name="overlay_timeout_hint">30 秒内不选，按「取消」处理</string>
     <string name="overlay_handoff_title">需要你来操作</string>
     <string name="overlay_handoff_hint">完成后点「继续」，DSH 接着做。</string>
@@ -79,7 +81,7 @@
     <string name="overlay_unlocked">已解除限制</string>
     <string name="overlay_unlocked_description">已解除限制，点按查看</string>
     <string name="overlay_time_remaining">还剩 %1$s</string>
-    <string name="overlay_window_title">DSH 手机操控</string>
+    <string name="overlay_window_title">DSH-LIVE 手机操控</string>
     <plurals name="overlay_seconds">
         <item quantity="other">%1$d 秒</item>
     </plurals>
@@ -126,6 +128,21 @@
     <string name="pet_wheel_hosts">切换主机</string>
     <string name="pet_wheel_snooze">今日隐藏</string>
     <string name="pet_wheel_settings">宠物设置</string>
+    <!-- 她一直在时的菜单 -->
+    <string name="pet_companion_talk">和她聊两句</string>
+    <string name="pet_companion_hint">和她说点什么</string>
+    <string name="pet_companion_typing">她在输入</string>
+    <string name="pet_companion_room">去她的小屋</string>
+    <string name="pet_companion_unwatch">先别看屏幕</string>
+    <string name="pet_companion_tuck">收到屏幕边上</string>
+    <string name="pet_companion_hide">隐藏一小时</string>
+    <string name="pet_wheel_talk">聊两句</string>
+    <string name="pet_wheel_room">去小屋</string>
+    <string name="pet_wheel_unwatch">别看屏幕</string>
+    <string name="pet_wheel_tuck">收到边上</string>
+    <string name="pet_wheel_hide">隐藏一会</string>
+    <string name="pet_companion_unwatched">她不看屏幕了，想让她再看，去小屋的设置里打开</string>
+    <string name="pet_companion_hidden">一小时后她再出来</string>
     <string name="pet_screenshot_unsupported">截图需要 Android 11 或更新版本。</string>
     <string name="pet_screenshot_accessibility">请先在 App 的手机操控设置中开启 DSH-LIVE 无障碍服务。</string>
     <string name="pet_screenshot_secure">当前页面禁止截图，DSH-LIVE 不会绕过它的保护。</string>
@@ -269,14 +286,14 @@
     <string name="install_ready_text">点按继续</string>
     <string name="install_failed_title">运行环境安装未完成</string>
     <string name="install_failed_text">点按查看</string>
-    <string name="service_channel">本地 DSH 引擎</string>
+    <string name="service_channel">本地 DSH-LIVE 引擎</string>
     <string name="service_channel_description">本地 DeepSeek Harness 运行时的运行状态</string>
-    <string name="service_starting_safe">正在以安全模式启动本地 DSH…</string>
-    <string name="service_starting">正在启动本地 DSH…</string>
-    <string name="service_running_safe">本地 DSH 安全模式运行中（插件未加载）</string>
-    <string name="service_running">本地 DSH 运行中</string>
+    <string name="service_starting_safe">正在以安全模式启动本地 DSH-LIVE…</string>
+    <string name="service_starting">正在启动本地 DSH-LIVE…</string>
+    <string name="service_running_safe">本地 DSH-LIVE 安全模式运行中（插件未加载）</string>
+    <string name="service_running">本地 DSH-LIVE 运行中</string>
     <string name="service_stopping">正在停止…</string>
-    <string name="service_title">本地 DSH</string>
+    <string name="service_title">本地 DSH-LIVE</string>
     <string name="service_stop_phone">停止手机操控</string>
     <string name="service_stop">停止引擎</string>
     <string name="service_package_checksum_failed">运行时包校验失败（sha256 不匹配），请重新安装 App</string>
@@ -309,4 +326,9 @@
     <string name="background_keep_save_failed">未能保存通道保持设置，请在重启 App 前确认。</string>
     <string name="background_viewport_invalid">未知的后台视口预设</string>
     <string name="background_viewport_save_failed">无法保存后台视口设置。</string>
+    <string name="voice_call_ongoing">DSH-LIVE 语音通话中</string>
+    <string name="voice_call_microphone">麦克风开启中</string>
+    <string name="voice_call_hang_up">挂断</string>
+    <string name="voice_call_channel">语音通话</string>
+    <string name="voice_call_channel_description">语音通话进行中的常驻通知</string>
 </resources>

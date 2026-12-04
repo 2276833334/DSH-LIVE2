@@ -48,68 +48,63 @@ class BrandMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final style = tile
-        ? _Style.tile
-        : color != null
-        ? _Style.mono
-        : Theme.of(context).brightness == Brightness.dark
-        ? _Style.dark
-        : _Style.light;
+    if (color != null && !tile) {
+      return Semantics(
+        label: AppInfo.wordmark,
+        image: true,
+        child: CustomPaint(
+          size: Size(size * aspect, size),
+          painter: _MonoWavePainter(color!),
+        ),
+      );
+    }
     return Semantics(
       label: AppInfo.wordmark,
       image: true,
-      child: CustomPaint(
-        size: tile ? Size.square(size) : Size(size * aspect, size),
-        painter: _BrandPainter(style, color),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(size * 0.22),
+        child: Image.asset(
+          'assets/brand/dsh-live-icon.png',
+          width: tile ? size : size * aspect,
+          height: size,
+          fit: BoxFit.cover,
+        ),
       ),
     );
   }
 }
 
-enum _Style { light, dark, mono, tile }
+class _MonoWavePainter extends CustomPainter {
+  const _MonoWavePainter(this.color);
 
-class _BrandPainter extends CustomPainter {
-  const _BrandPainter(this.style, this.color);
-
-  final _Style style;
-  final Color? color;
+  final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
-    canvas.save();
-    if (style == _Style.tile) {
-      const box = BrandGlyph.tileBox;
-      canvas.scale(size.width / box.width, size.height / box.height);
-      canvas.translate(-box.left, -box.top);
-      canvas.drawPath(BrandGlyph.tile, Paint()..shader = BrandGlyph.tileFill);
-      _glass(canvas, dark: true);
-    } else {
-      const box = BrandGlyph.box;
-      canvas.scale(size.height / box.height);
-      canvas.translate(-box.left, -box.top);
-      if (style == _Style.mono) {
-        final paint = Paint()..color = color!;
-        canvas.drawPath(BrandGlyph.body, paint);
-        canvas.drawPath(BrandGlyph.bubble, paint);
-      } else {
-        _glass(canvas, dark: style == _Style.dark);
-      }
-    }
-    canvas.restore();
-  }
+    final s = size.shortestSide;
+    final c = Offset(size.width / 2, size.height / 2);
+    final ringPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = s * 0.10;
+    canvas.drawCircle(c, s * 0.40, ringPaint);
 
-  /// The colour glyph: the tail's gradient over the whole silhouette, the fin (behind
-  /// the stem) and the belly (in front of it) over that, then the bubble.
-  static void _glass(Canvas canvas, {required bool dark}) {
-    canvas
-      ..drawPath(BrandGlyph.body, Paint()..shader = dark ? BrandGlyph.tailDark : BrandGlyph.tailLight)
-      ..drawPath(BrandGlyph.fin, Paint()..shader = dark ? BrandGlyph.finDark : BrandGlyph.finLight)
-      ..drawPath(BrandGlyph.belly, Paint()..shader = dark ? BrandGlyph.bellyDark : BrandGlyph.bellyLight)
-      ..drawPath(BrandGlyph.bubble, Paint()..shader = dark ? BrandGlyph.bubbleDark : BrandGlyph.bubbleLight);
+    final barPaint = Paint()
+      ..color = color
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = s * 0.11;
+    final heights = [0.22, 0.40, 0.26];
+    final xs = [-0.18, 0.0, 0.18];
+    for (var i = 0; i < 3; i++) {
+      final x = c.dx + xs[i] * s;
+      final half = heights[i] * s / 2;
+      canvas.drawLine(Offset(x, c.dy - half), Offset(x, c.dy + half), barPaint);
+    }
+    canvas.drawCircle(Offset(c.dx + s * 0.28, c.dy - s * 0.28), s * 0.10, Paint()..color = color);
   }
 
   @override
-  bool shouldRepaint(_BrandPainter old) => old.style != style || old.color != color;
+  bool shouldRepaint(_MonoWavePainter old) => old.color != color;
 }
 
 /// The glyph and a wordmark on one line.

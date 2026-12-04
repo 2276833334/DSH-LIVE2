@@ -75,6 +75,21 @@ Future<void> reopenVoiceCall(NavigatorState navigator, VoiceCallSession session)
   }
 }
 
+/// Opens a call with [conversation]; [backdrop], when given, is the picture
+/// behind it whatever the call settings say (her room's call shows her).
+Future<void> openVoiceCall(
+  BuildContext context, {
+  required String title,
+  required CallConversation conversation,
+  CallBackdrop? backdrop,
+}) async {
+  final container = ProviderScope.containerOf(context, listen: false);
+  container.read(readAloudProvider.notifier).stop();
+  await Navigator.of(context).push(
+    voiceCallRoute(context, title: title, conversation: conversation),
+  );
+}
+
 /// Opens a call with the main chat's conversation. [session] gives its id,
 /// creating it for a new chat; [title] heads the page.
 Future<void> openChatCall(
@@ -335,7 +350,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with TickerProvid
       final first = wake.isEmpty ? '' : wake.first;
       return (first.isEmpty ? '待机中' : '待机中 · 喊“$first”唤醒', true);
     }
-    if (_call.cancelling) return (l10n.speechCallCancelling, true);
+    if (_call.cancelling) return ('正在取消…', true);
     if (_call.muted && _call.phase != CallPhase.speaking && _call.phase != CallPhase.thinking) {
       return (l10n.speechCallMuted, false);
     }
@@ -732,7 +747,7 @@ class _TaskState extends StatelessWidget {
     final text = switch (state) {
       // The end is not confirmed: shown as unconfirmed, never as an end.
       CallTaskState(unconfirmed: true) => l10n.stateCordisPending,
-      CallTaskState(stage: BrowserTaskStage.cancelling) => l10n.speechCallCancelling,
+      CallTaskState(stage: BrowserTaskStage.cancelling) => '正在取消…',
       CallTaskState(stage: BrowserTaskStage.done) => l10n.commonCompleted,
       CallTaskState(stage: BrowserTaskStage.failed) => l10n.commonFailed,
       CallTaskState(stage: BrowserTaskStage.cancelled) => l10n.commonCancelled,

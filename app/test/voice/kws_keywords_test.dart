@@ -49,24 +49,25 @@ void main() {
 
     test('英语唤醒词走 ARPAbet', () {
       expect(compileWord('rival'), 'R AY1 V AH0 L');
+      expect(compileWord('ライバル'), 'R AY1 V AH0 L');
       expect(compileKeywords(['rival']), contains('R AY1 V AH0 L'));
     });
 
     test('日语假名与表外字安静跳过，不报错、不写半行', () {
-      expect(compileWord('ライバル'), isNull);
+      expect(compileWord('おやすみ'), isNull);
       expect(compileWord('龘'), isNull);
-      final keywords = compileKeywords(['ライバル', '搭档']);
-      expect(keywords, isNot(contains('ライバル')));
+      final keywords = compileKeywords(['おやすみ', '搭档']);
+      expect(keywords, isNot(contains('おやすみ')));
       expect(keywords, contains('搭档'));
       // 全部翻不出来：空字符串，而不是一堆废行。
-      expect(compileKeywords(['ライバル']), isEmpty);
+      expect(compileKeywords(['おやすみ']), isEmpty);
       expect(compileKeywords(const []), isEmpty);
     });
 
     test('splitCompilable 说清哪些能进 KWS、哪些只能靠声纹', () {
-      final split = splitCompilable(['搭档', 'ライバル', 'rival']);
+      final split = splitCompilable(['搭档', 'おやすみ', 'rival']);
       expect(split.compiled, ['搭档', 'rival']);
-      expect(split.skipped, ['ライバル']);
+      expect(split.skipped, ['おやすみ']);
     });
 
     test('keywordsBytes 就是那段文本的 UTF-8', () {

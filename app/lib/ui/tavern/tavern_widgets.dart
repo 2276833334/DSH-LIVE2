@@ -14,6 +14,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../tavern/tavern_backgrounds.dart';
 import '../../tavern/tavern_card_sites.dart';
@@ -59,11 +60,7 @@ class TavernPortrait extends StatelessWidget {
                       policy: ResizeImagePolicy.fit,
                     )
                   : FileImage(File(file));
-              return Image(
-                image: picture,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => _initial(context),
-              );
+              return Image(image: picture, fit: BoxFit.cover, errorBuilder: (_, _, _) => _initial(context));
             },
           )
         : _initial(context);
@@ -76,14 +73,9 @@ class TavernPortrait extends StatelessWidget {
   Widget _initial(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final initial = name.characters.isEmpty ? '?' : name.characters.first;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [scheme.primaryContainer, scheme.surfaceContainerHighest],
-        ),
-      ),
+    // A flat tint of the theme's accent: the initial says who it is.
+    return ColoredBox(
+      color: scheme.primaryContainer.withValues(alpha: 0.55),
       child: Center(
         child: Text(
           initial,
@@ -125,8 +117,9 @@ Future<bool> deleteTavernCharacters(BuildContext context, WidgetRef ref, List<Ta
 }
 
 /// Deletes [characters] from the tavern first, all of them, then lets their
-/// files go: a slow file never holds a character back.
+/// files go: a slow file never holds a character back. One thud for them all.
 Future<void> _deleteCharacters(WidgetRef ref, List<TavernCharacter> characters) async {
+  Feel.thud();
   final tavern = ref.read(tavernProvider);
   final live2d = ref.read(tavernLive2dRootProvider);
   final chats = <TavernChatSummary>[];
@@ -155,6 +148,7 @@ Future<bool> deleteTavernChat(BuildContext context, WidgetRef ref, String chatId
   final l10n = context.l10n;
   final ok = await _confirmDelete(context, title: l10n.tavernDeleteChatTitle, message: l10n.tavernDeleteChatMessage);
   if (!ok) return false;
+  Feel.thud();
   await ref.read(tavernProvider).deleteChat(chatId);
   await forgetTavernBackground(chatId);
   return true;
@@ -190,6 +184,10 @@ Future<bool> _confirmDelete(
   return ok == true;
 }
 
+/// The one card of a sheet without a title bar: the sheet's 20 gutter at
+/// the sides, as every sheet's cards and title have.
+const kTavernSheetMargin = EdgeInsets.fromLTRB(kSheetGutter, 16, kSheetGutter, 12);
+
 /// A one-row sheet of actions on something the person long-pressed.
 Future<void> showTavernActions(BuildContext context, List<(IconData, String, VoidCallback)> actions) =>
     showAppSheet<void>(
@@ -197,7 +195,7 @@ Future<void> showTavernActions(BuildContext context, List<(IconData, String, Voi
       builder: (sheet) => SafeArea(
         top: false,
         child: SheetGroup(
-          margin: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          margin: kTavernSheetMargin,
           children: [
             for (final (icon, title, onTap) in actions)
               SettingsTile(
@@ -257,7 +255,7 @@ Future<({TavernCharacter character, bool blank})?> showTavernImport(BuildContext
       // Four ways in: on a short screen they scroll rather than run off it.
       child: SingleChildScrollView(
         child: SheetGroup(
-          margin: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          margin: kTavernSheetMargin,
           children: [
             SettingsTile(
               key: const ValueKey('tavern-import-file'),

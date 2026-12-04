@@ -986,7 +986,7 @@ class VoiceCallController extends ChangeNotifier {
     // 待机口令（Batch 3 §7.2）：「先休息吧 / 退下 / 没事了」——让她闭嘴听着，
     // 但不结束通话。旁人说的不算（和急停同一道门）。
     if (!stranger && !_over && asksStandby(text)) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_asked');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_asked', speakerMatch: speakerResult);
       enterStandby(announce: true);
       return;
     }
@@ -995,7 +995,7 @@ class VoiceCallController extends ChangeNotifier {
     // the words on as a message — and kept even when the reading happened to
     // finish while they were being made out.
     if (!stranger && stopReading(text, tuning: tuning) && (over || _out != null || !_replyDone)) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'hush');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'hush', speakerMatch: speakerResult);
       _hushReading();
       return;
     }
@@ -1004,14 +1004,14 @@ class VoiceCallController extends ChangeNotifier {
     // interrupted, and the rest is read from where the reading stopped, so
     // neither what was queued behind it nor what arrived meanwhile is skipped.
     if (!stranger && _over && asksResume(text)) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'resume');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'resume', speakerMatch: speakerResult);
       _carryOn(resume: true);
       return;
     }
     // 旁人说的「停 / 别念了 / 别做了」不算局部命令：它们不过本地词库，一并送去复核。
     final taken = (!stranger && over) ? overWords(text, tuning: tuning) : OverWords.speech;
     if (taken == OverWords.backchannel && _over) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'backchannel');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'backchannel', speakerMatch: speakerResult);
       _carryOn(resume: true);
       return;
     }
@@ -1024,7 +1024,7 @@ class VoiceCallController extends ChangeNotifier {
     // reply that has already been read and a call without the realtime mode are
     // untouched.
     if (taken == OverWords.speech && _over && _hasMeaningfulWords(text) && !_takingTurn(text)) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'echo');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'echo', speakerMatch: speakerResult);
       _carryOn(resume: true);
       return;
     }
@@ -1032,7 +1032,7 @@ class VoiceCallController extends ChangeNotifier {
     // task's, never the chat's. Judged before [_cutIn], which would end the
     // conversation's turn — the task is not that turn, and it keeps running.
     if (!stranger && taken == OverWords.speech && _hasMeaningfulWords(text) && (tasks?.handles(text) ?? false)) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'task');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'task', speakerMatch: speakerResult);
       await _takeTask(text);
       return;
     }
@@ -1264,6 +1264,7 @@ class VoiceCallController extends ChangeNotifier {
         acoustics: acoustics,
         judgeAction: judgeAction,
         judgeLatencyMs: judgeLatencyMs,
+        speakerMatch: speakerResult,
       );
       // 停, agreement after she stopped, or nothing at all: nothing to send (where
       // she was cut off still goes with the next message).
@@ -1280,6 +1281,7 @@ class VoiceCallController extends ChangeNotifier {
       acoustics: acoustics,
       judgeAction: judgeAction,
       judgeLatencyMs: judgeLatencyMs,
+      speakerMatch: speakerResult,
     );
     _heard = text.trim();
     // 思考期补话无缝合流（Batch 1 §5.4）：上一句刚发出去、她还没张嘴，这句就不是新
@@ -1449,11 +1451,13 @@ class VoiceCallController extends ChangeNotifier {
     final activeDuration = speechDuration ?? duration;
 
     // 第一步：本地声纹门卫。
+    SpeakerMatchResult? standbySpeakerMatch;
     final verify = wakeVerifier ?? speakerVerifier;
     if (tuning.voiceprintGuard && verify != null) {
       final match = await verify(wav, speechDuration: speechDuration).catchError(
         (Object _) => SpeakerMatchResult.skipped,
       );
+      standbySpeakerMatch = match;
       if (_phase == CallPhase.ended) return;
       // 明确不是机主：不识别、不判、不唤醒。
       if (match.kind == SpeakerMatchKind.stranger) {
@@ -1465,7 +1469,7 @@ class VoiceCallController extends ChangeNotifier {
 
     // 第二步：超长的背景音不识别（录音是环录的，不能当成一句话）。
     if (activeDuration > const Duration(seconds: 5)) {
-      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_too_long');
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_too_long', speakerMatch: standbySpeakerMatch);
       if (_phase == CallPhase.hearing) _set(CallPhase.listening);
       return;
     }
@@ -1475,14 +1479,14 @@ class VoiceCallController extends ChangeNotifier {
     try {
       text = await cloud.transcribe(wav);
     } catch (_) {
-      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_asr_error');
+      _emitSample(wav, duration, speechDuration, liveCaption, '', 'standby_asr_error', speakerMatch: standbySpeakerMatch);
       if (_phase == CallPhase.hearing) _set(CallPhase.listening);
       return;
     }
     if (_phase == CallPhase.ended || _muted) return;
     if (!_hasMeaningfulWords(text) && _hasMeaningfulWords(liveCaption)) text = liveCaption.trim();
     if (!_hasMeaningfulWords(text)) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word', speakerMatch: standbySpeakerMatch);
       if (_phase == CallPhase.hearing) _set(CallPhase.listening);
       return;
     }
@@ -1490,7 +1494,7 @@ class VoiceCallController extends ChangeNotifier {
     final hit = matchWakeWord(text, tuning.wakeWords);
     if (hit == null) {
       // 没叫她：机主在待机时跟旁人聊天不该把她叫醒。
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_no_wake_word', speakerMatch: standbySpeakerMatch);
       if (_phase == CallPhase.hearing) _set(CallPhase.listening);
       return;
     }
@@ -1498,11 +1502,11 @@ class VoiceCallController extends ChangeNotifier {
     // 第四步：命中了。只喊了词：应一声就完事；带着正文：直接往下走。
     final remainder = hit.remainder.trim();
     if (remainder.isEmpty) {
-      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke');
+      _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke', speakerMatch: standbySpeakerMatch);
       wakeUp(announce: true);
       return;
     }
-    _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke_with_text');
+    _emitSample(wav, duration, speechDuration, liveCaption, text, 'standby_woke_with_text', speakerMatch: standbySpeakerMatch);
     _cancelPendingWakeReply();
     wakeUp();
     // 剩下的那句当成正常听到的一句走下去（不用用户复述）：

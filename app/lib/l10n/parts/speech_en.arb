@@ -93,7 +93,6 @@
   "speechCallThinking": "Thinking",
   "speechCallSpeaking": "Speaking. Tap the light to skip",
   "speechCallMuted": "Muted",
-  "speechCallCancelling": "Cancelling",
   "speechCallEnded": "Call ended",
   "speechCallEndPermission": "No microphone permission",
   "speechCallEndMicrophone": "The microphone is busy or can't be opened",

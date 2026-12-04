@@ -6,15 +6,14 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/notify_state.dart';
 import '../bots/bot_alerts.dart';
 import '../common/discard_guard.dart';
-import '../speech/call/voice_call_session.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 
@@ -90,7 +89,6 @@ class _ChatAlertHostState extends ConsumerState<ChatAlertHost> {
     widget.onReveal?.call(false);
     // A Bot or group chat notification opens that chat.
     if (openDsBotTap(context, tap)) return;
-    ref.read(voiceCallSessionsProvider).minimizeActive();
     Navigator.of(context, rootNavigator: true).popUntil((route) => route.isFirst);
     ref.read(chatAlertsProvider.notifier).open(tap.host, tap.sessionId);
   }
@@ -151,10 +149,9 @@ class _AlertBannerLayerState extends ConsumerState<AlertBannerLayer> {
 
   Future<void> _open(ChatAlert alert) async {
     if (!await DiscardGuard.confirmLeave(context) || !mounted) return;
-    HapticFeedback.selectionClick();
+    Feel.tick();
     final alerts = ref.read(chatAlertsProvider.notifier);
     alerts.dismissBanner(alert);
-    ref.read(voiceCallSessionsProvider).minimizeActive();
     Navigator.of(context, rootNavigator: true).popUntil((route) => route.isFirst);
     widget.onOpened?.call();
     alerts.open(alert.host, alert.sessionId);
