@@ -93,7 +93,6 @@
   "speechCallThinking": "想一想",
   "speechCallSpeaking": "正在说，轻点光球可以跳过",
   "speechCallMuted": "已静音",
-  "speechCallCancelling": "正在取消",
   "speechCallEnded": "通话已结束",
   "speechCallEndPermission": "没有麦克风权限",
   "speechCallEndMicrophone": "麦克风被占用或打不开",

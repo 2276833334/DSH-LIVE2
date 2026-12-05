@@ -18,6 +18,7 @@ import '../../l10n/l10n.dart';
 import '../../media/gallery.dart' show imageProviderBytes;
 import '../../state/artifact_files.dart';
 import '../../state/artifacts.dart';
+import '../../state/image_snapshots.dart';
 import '../../state/sheet_files.dart';
 import '../../state/workspace_state.dart';
 import '../common/capsule_chip.dart';
@@ -191,7 +192,8 @@ Future<void> runArtifactAction(
 
 /// [artifact] with an absolute path (the Host resolves a relative one).
 Future<Artifact> _absolute(WidgetRef ref, String sessionId, Artifact artifact) async {
-  if (artifact.path.startsWith('/')) return artifact;
+  // A historical image must remain readable even after its source was deleted.
+  if (artifact.snapshotImage || artifact.path.startsWith('/')) return artifact;
   final source = ref.read(workspaceSourceProvider(sessionId));
   if (source == null) throw const ArtifactError('offline');
   final stat = await source.stat(artifact.path);
@@ -209,12 +211,15 @@ Future<Artifact> _absolute(WidgetRef ref, String sessionId, Artifact artifact) a
 /// A preview failure in words, and whether it is about the file itself.
 ({String title, String? message, _Fix fix}) _problemOf(Object error) {
   final code = switch (error) {
+    ImageSnapshotMissing() => 'missing',
+    ImageSnapshotTooLarge() => 'snapshot-too-large',
     DshRemoteException(:final code) => code,
     ArtifactError(:final code) => code,
     SheetFormatException() => 'sheet',
     _ => '',
   };
   return switch (code) {
+    'snapshot-too-large' => (title: appL10n.viewArtifactLarge, message: null, fix: _Fix.none),
     'sheet' => (title: appL10n.viewArtifactNoPreview, message: null, fix: _Fix.open),
     'workspace-file/not-text' => (
       title: appL10n.viewArtifactNoPreview,
@@ -233,6 +238,25 @@ enum _Fix { none, retry, open }
 /// 一个文件的预览页:图片可缩放,PDF 逐页显示,Markdown 排版显示,文本带行号,
 /// 表格固定表头。右上角:分享和更多操作(打开、存到「下载」、复制路径)。
 /// 文件变了自动刷新。
+/// Where a preview opened under it goes; without one, a page of its own.
+/// 伙伴小屋 keeps them over her room instead, so she stays in sight.
+class PreviewHost extends InheritedWidget {
+  const PreviewHost({super.key, required this.show, required super.child});
+
+  final void Function(Widget page) show;
+
+  static PreviewHost? maybeOf(BuildContext context) => context.getInheritedWidgetOfExactType<PreviewHost>();
+
+  @override
+  bool updateShouldNotify(PreviewHost oldWidget) => false;
+}
+
+/// Opens [page], a preview, where [context] keeps them ([PreviewHost]).
+Future<void> openPreview(BuildContext context, Widget page) async {
+  if (PreviewHost.maybeOf(context) case final host?) return host.show(page);
+  await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+}
+
 class ArtifactPreviewPage extends ConsumerStatefulWidget {
   const ArtifactPreviewPage({
     super.key,
@@ -331,6 +355,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
 
   /// Watches the file: a new version reloads, deletion says so.
   void _follow() {
+    if (_artifact.snapshotImage) return;
     final epoch = _watchEpoch;
     final source = ref.read(workspaceSourceProvider(widget.sessionId));
     if (source == null) return;
@@ -1405,6 +1430,13 @@ class _ImagePreviewState extends ConsumerState<_ImagePreview> {
   }
 
   @override
+  void dispose() {
+    // Its full-size decode would sit in the image cache; the next visit evicts it first anyway.
+    if (_file case final file?) PaintingBinding.instance.imageCache.evict(FileImage(file), includeLive: false);
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(_ImagePreview old) {
     super.didUpdateWidget(old);
     if (old.revision != widget.revision) unawaited(_load());
@@ -1414,7 +1446,7 @@ class _ImagePreviewState extends ConsumerState<_ImagePreview> {
     final token = ++_token;
     final files = ref.read(artifactFilesProvider);
     try {
-      if (!files.isLocal) {
+      if (!files.isLocal && !widget.artifact.snapshotImage) {
         final stat = await ref.read(workspaceSourceProvider(widget.sessionId))?.stat(widget.artifact.path);
         _bytes = stat?.bytes;
         if ((stat?.bytes ?? 0) > _remoteImageBytes) {
@@ -1800,6 +1832,14 @@ class _PdfPage extends StatefulWidget {
 
 class _PdfPageState extends State<_PdfPage> {
   late final Future<Uint8List> _png = widget.channel.pdfPage(widget.path, widget.index, widget.pixels);
+  MemoryImage? _image;
+
+  @override
+  void dispose() {
+    // Rendering this page again produces new PNG bytes and a different cache key.
+    if (_image case final image?) PaintingBinding.instance.imageCache.evict(image, includeLive: false);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1816,8 +1856,8 @@ class _PdfPageState extends State<_PdfPage> {
           if (bytes == null || bytes.isEmpty) {
             return snapshot.hasError ? const Center(child: Icon(AppIcons.imageBroken)) : const SizedBox.expand();
           }
-          return Image.memory(
-            bytes,
+          return Image(
+            image: _image ??= MemoryImage(bytes),
             fit: BoxFit.contain,
             gaplessPlayback: true,
             semanticLabel: l10n.viewArtifactPage(widget.index + 1),

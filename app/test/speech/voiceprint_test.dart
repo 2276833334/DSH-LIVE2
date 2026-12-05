@@ -9,6 +9,7 @@ import 'package:dsh_app/speech/call/voice_tuning.dart';
 import 'package:dsh_app/speech/call/voice_turn_judge.dart';
 import 'package:dsh_app/speech/speech_audio.dart';
 import 'package:dsh_app/speech/speech_out.dart';
+import 'package:dsh_app/state/voiceprint_state.dart';
 import 'package:dsh_app/voice/speaker_model_store.dart';
 import 'package:dsh_app/voice/speaker_voiceprint.dart';
 
@@ -299,7 +300,7 @@ void main() {
     late VoiceJudgeAction nextJudgeAction;
     late SpeakerMatchResult nextSpeakerResult;
 
-    VoiceCallController makeController() {
+    VoiceCallController makeController({Future<void> Function(AcousticSample)? onAcousticSample}) {
       audio = FakeAudio();
       conversation = FakeConversation();
       cloud = FakeCloud();
@@ -319,6 +320,7 @@ void main() {
         choices: () async => (bargeIn: true, speaker: true, spokenHint: null, pause: CallPause.normal),
         tuning: const VoiceTuning(fastSlowGate: true, voiceprintGuard: true),
         speakerVerifier: (_, {speechDuration}) async => nextSpeakerResult,
+        onAcousticSample: onAcousticSample,
         turnJudge: (ctx) async {
           judged.add(ctx);
           return VoiceJudgeResult(action: nextJudgeAction, source: 'fake', raw: nextJudgeAction.name);
@@ -420,6 +422,74 @@ void main() {
       expect(judged.single.speakerHint, contains('声纹不确定'));
       expect(conversation.sent, ['我在远一点问你个问题']);
       call.hangUp();
+    });
+
+    test('classifyVerifyWavDuration routes <0.35s to tooShort, 0.35-0.8s to wake, >=0.8s to chat', () {
+      expect(classifyVerifyWavDuration(_toneWav(amplitude: 5000, frames: 10)), VoiceprintVerifyMode.tooShort);
+      expect(classifyVerifyWavDuration(_toneWav(amplitude: 5000, frames: 20)), VoiceprintVerifyMode.wake);
+      expect(classifyVerifyWavDuration(_toneWav(amplitude: 5000, frames: 45)), VoiceprintVerifyMode.chat);
+    });
+
+    test('chat and stop samples include speakerMatch and speakerScore', () async {
+      final samples = <AcousticSample>[];
+      final call = makeController(onAcousticSample: (s) async => samples.add(s));
+      await call.start();
+
+      nextSpeakerResult = const SpeakerMatchResult(kind: SpeakerMatchKind.owner, score: 0.72, reason: 'owner');
+      cloud.text = '今天天气怎么样';
+      audio.emit(const SpeechStart(over: false));
+      audio.emit(Utterance(_toneWav(amplitude: 6000), const Duration(milliseconds: 1200)));
+      await _pump();
+
+      final chatSample = samples.where((s) => s.action == 'chat').single;
+      expect(chatSample.speakerMatch, 'owner');
+      expect(chatSample.speakerScore, 0.72);
+
+      call.hangUp();
+    });
+
+    test('trimActiveFloat32Samples strips silence and accepts 250ms (4000 samples)', () {
+      final padded = Float32List(16000);
+      for (var i = 6400; i < 6400 + 4000; i++) {
+        padded[i] = i.isEven ? 0.2 : -0.2;
+      }
+      final trimmed = trimActiveFloat32Samples(padded, minSamples: 4000);
+      expect(trimmed, isNotNull);
+      expect(trimmed!.length, greaterThanOrEqualTo(4000));
+      expect(trimmed.length, lessThan(10000));
+
+      final tooShort = Float32List(16000);
+      for (var i = 0; i < 2000; i++) {
+        tooShort[i] = 0.2;
+      }
+      expect(trimActiveFloat32Samples(tooShort, minSamples: 4000), isNull);
+    });
+
+    test('OwnerVoiceprintProfile adaptiveSamples serialize, deduplicate, cap, and boost Top-2', () {
+      final a = Float32List.fromList([1, 0, 0, 0]);
+      final b = Float32List.fromList([0.2, 0.98, 0, 0]);
+      final profile = OwnerVoiceprintProfile(
+        dim: 4,
+        chatSamples: [a],
+        wakeSamples: [a],
+        updatedAt: DateTime.utc(2026, 12, 1),
+      );
+      // Duplicate (> 0.96) is skipped.
+      expect(profile.withAdaptiveSample(Float32List.fromList([0.99, 0.05, 0, 0])), isNull);
+
+      // Distinct environment sample is added and serialized.
+      final updated = profile.withAdaptiveSample(b, maxAdaptive: 2);
+      expect(updated, isNotNull);
+      expect(updated!.adaptiveSamples, hasLength(1));
+      final restored = OwnerVoiceprintProfile.fromJson(updated.toJson());
+      expect(restored!.adaptiveSamples, hasLength(1));
+      expect(restored.verifyChat(b).kind, SpeakerMatchKind.owner);
+
+      // Appending chat sample preserves wakeSamples & adaptiveSamples and caps at maxChat.
+      final appended = restored.withAppendedChatSample(b, maxChat: 1);
+      expect(appended.chatSamples, hasLength(1));
+      expect(appended.wakeSamples, hasLength(1));
+      expect(appended.adaptiveSamples, hasLength(1));
     });
   });
 }

@@ -24,9 +24,7 @@ class AppUpdateTiles extends ConsumerWidget {
     final update = ref.watch(appUpdateProvider);
     // No way to check at all; HarmonyOS checks, and its sheet only offers a page.
     if (!update.checkable) return const SizedBox.shrink();
-    final controller = ref.read(appUpdateProvider.notifier);
     final tint = this.tint;
-    final l10n = context.l10n;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -37,15 +35,6 @@ class AppUpdateTiles extends ConsumerWidget {
           value: _value(context, update),
           onTap: update.check == UpdateCheckPhase.checking ? null : () => unawaited(checkForUpdates(context, ref)),
           chevron: update.check != UpdateCheckPhase.checking,
-        ),
-        const SizedBox(height: 2),
-        SettingsSwitchTile(
-          icon: tint == null ? null : AppIcons.autoUpdate,
-          tint: tint ?? 0,
-          spot: Spots.updateAuto,
-          subtitle: l10n.updateAutoCheckDaily,
-          value: update.autoCheck,
-          onChanged: (v) => unawaited(controller.setAutoCheck(v)),
         ),
       ],
     );

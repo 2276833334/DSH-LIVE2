@@ -122,20 +122,37 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
       }
       final controller = ref.read(voiceprintProvider.notifier);
       if (verify) {
-        final match = await controller.verifyChatWav(wav);
+        final sensitivity = ref.read(callSettingsProvider).voiceprintSensitivity;
+        final (:match, :mode) = await controller.verifyAutoWav(wav, sensitivity: sensitivity);
         if (!mounted) return;
-        final pct = match.score == null ? '' : '（匹配度 ${(match.score! * 100).round()}%）';
+        final modeLabel = mode == VoiceprintVerifyMode.wake ? '唤醒词短句' : '日常短话';
+        final detail = match.score == null ? '' : '（匹配度 ${(match.score! * 100).round()}% · $modeLabel）';
         setState(() {
           _verifyResult = switch (match.kind) {
-            SpeakerMatchKind.owner => '识别结果：机主本人$pct',
-            SpeakerMatchKind.uncertain => '识别结果：不确定$pct，建议在安静环境重录',
-            SpeakerMatchKind.stranger => '识别结果：非机主旁人$pct',
-            SpeakerMatchKind.skipped => '声音太短或模型未就绪，请完整读完一句话',
+            SpeakerMatchKind.owner => '识别结果：机主本人$detail',
+            SpeakerMatchKind.uncertain => '识别结果：不确定$detail，建议在安静环境重录',
+            SpeakerMatchKind.stranger => '识别结果：非机主旁人$detail',
+            SpeakerMatchKind.skipped => '声音太短（不到 0.35 秒）或模型未就绪，请靠近手机再试一次',
           };
         });
         return;
       }
       if (slot == null) return;
+      if (slot == 'append:chat') {
+        final embedding = await controller.extractSampleFromWav(wav, short: false);
+        if (!mounted) return;
+        if (embedding == null) {
+          setState(() => _notice = '这句话太短或声音太轻，请完整说一句 1 秒以上的话');
+          return;
+        }
+        final count = await controller.appendChatSample(
+          embedding,
+          sensitivity: ref.read(callSettingsProvider).voiceprintSensitivity,
+        );
+        if (!mounted) return;
+        setState(() => _notice = '已追加环境样本（当前日常样本共 ${count ?? 1} 条），下一通通话自动生效');
+        return;
+      }
       final isWake = slot.startsWith('wake:');
       final index = int.parse(slot.split(':').last);
       final embedding = await controller.extractSampleFromWav(wav, short: isWake);
@@ -288,14 +305,14 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
                   value: Text(
                     vp.profile == null
                         ? '已录入'
-                        : '已录入（唤醒词 ${vp.profile!.wakeSamples.length} 条 · 日常 ${vp.profile!.chatSamples.length} 条）',
+                        : '已录入（唤醒词 ${vp.profile!.wakeSamples.length} 条 · 日常 ${vp.profile!.chatSamples.length} 条${vp.profile!.adaptiveSamples.isNotEmpty ? ' · 自适应 ${vp.profile!.adaptiveSamples.length} 条' : ''}）',
                   ),
                 ),
               if (_hasAnySample || vp.enrolled)
                 SettingsTile(
                   key: const ValueKey('voiceprint-verify-test'),
                   title: _verifyingSample ? '正在录音…点击「说完了」' : '验证一下是不是我',
-                  subtitle: _verifyResult ?? '说一句 1 秒以上的话，测试真实匹配度',
+                  subtitle: _verifyResult ?? '说一声唤醒词或一句日常话，按说话长短自动测试真实匹配度',
                   onTap: inCall || _busy
                       ? null
                       : _verifyingSample
@@ -357,6 +374,20 @@ class _VoiceprintPageState extends ConsumerState<VoiceprintPage> {
                       : _recordingSlot == 'chat:$i'
                       ? () => unawaited(_stopRecord())
                       : () => unawaited(_startRecord(slot: 'chat:$i')),
+                ),
+              if (vp.enrolled)
+                SettingsTile(
+                  key: const ValueKey('voiceprint-append-env'),
+                  title: _recordingSlot == 'append:chat' ? '正在录音…点击「说完了」' : '追加一条当前环境样本',
+                  subtitle: _recordingSlot == 'append:chat'
+                      ? '正在录音（音量 ${(_level * 100).round()}%），说完后点右侧「说完了」'
+                      : '在嘈杂或远距离环境补录一句（不覆盖旧样本，最多 12 条）',
+                  value: Text(_recordingSlot == 'append:chat' ? '说完了' : '追加'),
+                  onTap: inCall || _busy
+                      ? null
+                      : _recordingSlot == 'append:chat'
+                      ? () => unawaited(_stopRecord())
+                      : () => unawaited(_startRecord(slot: 'append:chat')),
                 ),
             ],
           ),

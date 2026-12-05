@@ -11,6 +11,14 @@ import '../voice/speaker_voiceprint.dart';
 
 enum VoiceprintModelPhase { loading, notInstalled, downloading, verifying, ready, error }
 
+enum VoiceprintVerifyMode { tooShort, wake, chat }
+
+VoiceprintVerifyMode classifyVerifyWavDuration(Uint8List wav) {
+  final active = wavToActiveFloat32Samples(wav, minSamples: 5600);
+  if (active == null) return VoiceprintVerifyMode.tooShort;
+  return active.length >= 12800 ? VoiceprintVerifyMode.chat : VoiceprintVerifyMode.wake;
+}
+
 @immutable
 class VoiceprintState {
   const VoiceprintState({
@@ -178,6 +186,7 @@ class VoiceprintController extends Notifier<VoiceprintState> {
       dim: all.first.length,
       chatSamples: chatSamples,
       wakeSamples: wakeSamples,
+      adaptiveSamples: state.profile?.adaptiveSamples ?? const [],
       updatedAt: DateTime.now(),
       sensitivity: sensitivity ?? state.profile?.sensitivity ?? VoiceprintSensitivity.balanced,
     );
@@ -195,6 +204,7 @@ class VoiceprintController extends Notifier<VoiceprintState> {
       dim: profile.dim,
       chatSamples: profile.chatSamples,
       wakeSamples: profile.wakeSamples,
+      adaptiveSamples: profile.adaptiveSamples,
       updatedAt: profile.updatedAt,
       sensitivity: sensitivity,
     );
@@ -226,10 +236,10 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     if (path == null || !state.modelReady) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'model_missing');
     }
-    if (speechDuration != null && speechDuration < const Duration(milliseconds: 350)) {
+    if (speechDuration != null && speechDuration < const Duration(milliseconds: 250)) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'too_short');
     }
-    final samples = wavToActiveFloat32Samples(wav, minSamples: 5600); // >= 0.35s active speech
+    final samples = wavToActiveFloat32Samples(wav, minSamples: 4000); // >= 0.25s active speech
     if (samples == null) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'too_short');
     }
@@ -258,12 +268,13 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     if (path == null || !state.modelReady) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'model_missing');
     }
-    if (pcm16k.length < pcm16kMinSamples) {
+    final active = trimActiveFloat32Samples(pcm16k, minSamples: pcm16kMinSamples);
+    if (active == null) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'too_short');
     }
     try {
       final worker = ref.read(speakerEmbeddingWorkerProvider);
-      final embedding = await worker.extract(path, pcm16k).timeout(const Duration(milliseconds: 1500));
+      final embedding = await worker.extract(path, active).timeout(const Duration(milliseconds: 1500));
       return profile.verifyWake(embedding, sensitivity: sensitivity);
     } catch (_) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'extract_failed');
@@ -282,12 +293,13 @@ class VoiceprintController extends Notifier<VoiceprintState> {
     if (path == null || !state.modelReady) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'model_missing');
     }
-    if (pcm16k.length < pcm16kMinSamples) {
+    final active = trimActiveFloat32Samples(pcm16k, minSamples: pcm16kMinSamples);
+    if (active == null) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'too_short');
     }
     try {
       final worker = ref.read(speakerEmbeddingWorkerProvider);
-      final embedding = await worker.extract(path, pcm16k).timeout(const Duration(milliseconds: 1500));
+      final embedding = await worker.extract(path, active).timeout(const Duration(milliseconds: 1500));
       return profile.verifyBargeIn(embedding, sensitivity: sensitivity);
     } catch (_) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'extract_failed');
@@ -319,15 +331,70 @@ class VoiceprintController extends Notifier<VoiceprintState> {
       final worker = ref.read(speakerEmbeddingWorkerProvider);
       final embedding = await worker.extract(path, samples).timeout(const Duration(milliseconds: 1500));
       // 通话刚改的档位立即生效：不能等下一通才算数。
-      return profile.verifyChat(embedding, sensitivity: sensitivity);
+      final result = profile.verifyChat(embedding, sensitivity: sensitivity);
+      if (result.kind == SpeakerMatchKind.owner && (result.score ?? 0) >= 0.60 && samples.length >= 24000) {
+        unawaited(_learnAdaptiveEmbedding(embedding));
+      }
+      return result;
     } catch (_) {
       return const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'extract_failed');
     }
   }
+
+  Future<void> _learnAdaptiveEmbedding(Float32List embedding) async {
+    final current = state.profile;
+    if (current == null) return;
+    final next = current.withAdaptiveSample(embedding);
+    if (next == null) return;
+    final profileStore = await ref.read(ownerVoiceprintStoreProvider.future);
+    await profileStore.save(next);
+    if (!ref.mounted) return;
+    state = state.copyWith(profile: next, clearError: true);
+  }
+
+  /// 追加一条多场景日常样本（不覆盖旧样本，最多 12 条）。
+  Future<int?> appendChatSample(Float32List sample, {VoiceprintSensitivity? sensitivity}) async {
+    final current = state.profile;
+    final next = current == null
+        ? OwnerVoiceprintProfile(
+            dim: sample.length,
+            chatSamples: [sample],
+            updatedAt: DateTime.now(),
+            sensitivity: sensitivity ?? VoiceprintSensitivity.balanced,
+          )
+        : current.withAppendedChatSample(sample, sensitivity: sensitivity);
+    final profileStore = await ref.read(ownerVoiceprintStoreProvider.future);
+    await profileStore.save(next);
+    if (!ref.mounted) return null;
+    state = state.copyWith(profile: next, clearError: true);
+    return next.chatSamples.length;
+  }
+
+  /// 按有效人声时长自动分流：0.35s~0.8s 走唤醒词校验，>=0.8s 走日常短话校验。
+  Future<({SpeakerMatchResult match, VoiceprintVerifyMode mode})> verifyAutoWav(
+    Uint8List wav, {
+    VoiceprintSensitivity? sensitivity,
+  }) async {
+    final mode = classifyVerifyWavDuration(wav);
+    return switch (mode) {
+      VoiceprintVerifyMode.tooShort => (
+        match: const SpeakerMatchResult(kind: SpeakerMatchKind.skipped, reason: 'too_short'),
+        mode: mode,
+      ),
+      VoiceprintVerifyMode.wake => (
+        match: await verifyWakeWordWav(wav, sensitivity: sensitivity),
+        mode: mode,
+      ),
+      VoiceprintVerifyMode.chat => (
+        match: await verifyChatWav(wav, sensitivity: sensitivity),
+        mode: mode,
+      ),
+    };
+  }
 }
 
-/// 播报中急停验真的最短样本数：350 ms @ 16 kHz。
-const int pcm16kMinSamples = 5600;
+/// 播报中急停验真的最短样本数：250 ms @ 16 kHz。
+const int pcm16kMinSamples = 4000;
 
 final voiceprintProvider = NotifierProvider<VoiceprintController, VoiceprintState>(VoiceprintController.new);
 

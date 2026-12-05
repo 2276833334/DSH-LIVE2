@@ -128,6 +128,39 @@ Float32List? wavToActiveFloat32Samples(Uint8List wav, {int minSamples = 9600}) {
   return out;
 }
 
+/// Trims leading/trailing near-silence (< -48 dBFS) from 16 kHz Float32 PCM,
+/// returning active speech samples if at least [minSamples] remain.
+Float32List? trimActiveFloat32Samples(Float32List pcm, {int minSamples = 4000}) {
+  const frameSamples = 320; // 20 ms at 16 kHz
+  final frameCount = pcm.length ~/ frameSamples;
+  if (frameCount <= 0) return null;
+
+  const activeThresholdSq = 1.584893e-5; // -48 dBFS
+  var firstActive = -1;
+  var lastActive = -1;
+
+  for (var f = 0; f < frameCount; f++) {
+    var sumSq = 0.0;
+    final base = f * frameSamples;
+    for (var i = 0; i < frameSamples; i++) {
+      final s = pcm[base + i];
+      sumSq += s * s;
+    }
+    if (sumSq / frameSamples >= activeThresholdSq) {
+      if (firstActive < 0) firstActive = f;
+      lastActive = f;
+    }
+  }
+
+  if (firstActive < 0 || lastActive < firstActive) return null;
+  final paddedStart = math.max(0, firstActive - 2) * frameSamples;
+  final paddedEnd = math.min(pcm.length, (lastActive + 3) * frameSamples);
+  final activeLen = paddedEnd - paddedStart;
+  if (activeLen < minSamples) return null;
+
+  return Float32List.sublistView(pcm, paddedStart, paddedEnd);
+}
+
 (int, int)? _findPcmDataRange(Uint8List wav) {
   if (wav.length < 44) return null;
   if (wav[0] != 0x52 || wav[1] != 0x49 || wav[2] != 0x46 || wav[3] != 0x46) return null;
@@ -197,10 +230,12 @@ class OwnerVoiceprintProfile {
     required this.dim,
     required List<Float32List> chatSamples,
     List<Float32List> wakeSamples = const [],
+    List<Float32List> adaptiveSamples = const [],
     required this.updatedAt,
     this.sensitivity = VoiceprintSensitivity.balanced,
   })  : chatSamples = List.unmodifiable([for (final s in chatSamples) l2Normalize(s)]),
         wakeSamples = List.unmodifiable([for (final s in wakeSamples) l2Normalize(s)]),
+        adaptiveSamples = List.unmodifiable([for (final s in adaptiveSamples) l2Normalize(s)]),
         chatCentroid = centroidEmbedding(chatSamples),
         wakeCentroid = centroidEmbedding(wakeSamples),
         selfBaseline = _baselineOf(chatSamples);
@@ -217,6 +252,9 @@ class OwnerVoiceprintProfile {
   /// 日常短话样本（录入时的整句话）。
   final List<Float32List> chatSamples;
   final Float32List chatCentroid;
+
+  /// 通话中自动学到的多环境自适应样本（不覆盖手动录入的锚点样本）。
+  final List<Float32List> adaptiveSamples;
 
   /// 录入时算出的自己的分数基准（样本两两相似度均值）。
   final double? selfBaseline;
@@ -245,17 +283,24 @@ class OwnerVoiceprintProfile {
     return pairs == 0 ? null : sum / pairs;
   }
 
-  /// 对一组样本比对：先看均值，再看最像的那一个（打九五折），
-  /// 取两者中更高的那个——跟旧版一样，只是舍入那一组可选样本。
+  /// 对一组样本比对：先看中心向量，再看最像的前 2 条样本均值（Top-2，去掉 0.95 折），
+  /// 取两者中更高的那个——多场景样本时不会因为均值被拉平而掉分。
   double _scoreAgainst(Float32List norm, List<Float32List> against, Float32List centroidOfThem) {
     if (against.isEmpty) return -1.0;
     final centroidScore = cosineSimilarity(norm, centroidOfThem);
-    var bestSample = -1.0;
+    var top1 = -1.0;
+    var top2 = -1.0;
     for (final s in against) {
       final sc = cosineSimilarity(norm, s);
-      if (sc > bestSample) bestSample = sc;
+      if (sc > top1) {
+        top2 = top1;
+        top1 = sc;
+      } else if (sc > top2) {
+        top2 = sc;
+      }
     }
-    return math.max(centroidScore, bestSample * 0.95);
+    final topK = against.length >= 2 && top2 > -1.0 ? (top1 + top2) / 2.0 : top1;
+    return math.max(centroidScore, topK);
   }
 
   /// 旧接口：按给定阈值比对日常样本（与旧版一样），只多了一层
@@ -270,8 +315,9 @@ class OwnerVoiceprintProfile {
     if (_isSilent(norm)) return SpeakerMatchResult.skipped;
     final source = chatSamples.isNotEmpty ? chatSamples : wakeSamples;
     final centroidOfSource = chatSamples.isNotEmpty ? chatCentroid : wakeCentroid;
-    if (source.isEmpty) return SpeakerMatchResult.skipped;
-    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    if (source.isEmpty && adaptiveSamples.isEmpty) return SpeakerMatchResult.skipped;
+    final combined = adaptiveSamples.isEmpty ? source : [...source, ...adaptiveSamples];
+    final effective = _scoreAgainst(norm, combined, centroidOfSource);
     return _classify(
       effective,
       owner: clampByBaseline(ownerThreshold, selfBaseline),
@@ -289,8 +335,9 @@ class OwnerVoiceprintProfile {
     if (_isSilent(norm)) return SpeakerMatchResult.skipped;
     final source = wakeSamples.isNotEmpty ? wakeSamples : chatSamples;
     final centroidOfSource = wakeSamples.isNotEmpty ? wakeCentroid : chatCentroid;
-    if (source.isEmpty) return SpeakerMatchResult.skipped;
-    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    if (source.isEmpty && adaptiveSamples.isEmpty) return SpeakerMatchResult.skipped;
+    final combined = adaptiveSamples.isEmpty ? source : [...source, ...adaptiveSamples];
+    final effective = _scoreAgainst(norm, combined, centroidOfSource);
     final threshold = clampByBaseline(tier.wakeThreshold, selfBaseline);
     return _classify(effective, owner: threshold, stranger: threshold - 0.08);
   }
@@ -303,8 +350,9 @@ class OwnerVoiceprintProfile {
     if (_isSilent(norm)) return SpeakerMatchResult.skipped;
     final source = chatSamples.isNotEmpty ? chatSamples : wakeSamples;
     final centroidOfSource = chatSamples.isNotEmpty ? chatCentroid : wakeCentroid;
-    if (source.isEmpty) return SpeakerMatchResult.skipped;
-    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    if (source.isEmpty && adaptiveSamples.isEmpty) return SpeakerMatchResult.skipped;
+    final combined = adaptiveSamples.isEmpty ? source : [...source, ...adaptiveSamples];
+    final effective = _scoreAgainst(norm, combined, centroidOfSource);
     final threshold = clampByBaseline(tier.bargeInThreshold, selfBaseline);
     return _classify(effective, owner: threshold, stranger: threshold - 0.08);
   }
@@ -317,8 +365,9 @@ class OwnerVoiceprintProfile {
     if (_isSilent(norm)) return SpeakerMatchResult.skipped;
     final source = chatSamples.isNotEmpty ? chatSamples : wakeSamples;
     final centroidOfSource = chatSamples.isNotEmpty ? chatCentroid : wakeCentroid;
-    if (source.isEmpty) return SpeakerMatchResult.skipped;
-    final effective = _scoreAgainst(norm, source, centroidOfSource);
+    if (source.isEmpty && adaptiveSamples.isEmpty) return SpeakerMatchResult.skipped;
+    final combined = adaptiveSamples.isEmpty ? source : [...source, ...adaptiveSamples];
+    final effective = _scoreAgainst(norm, combined, centroidOfSource);
     return _classify(
       effective,
       owner: clampByBaseline(tier.chatOwnerThreshold, selfBaseline),
@@ -354,6 +403,10 @@ class OwnerVoiceprintProfile {
       'wakeSamples': [
         for (final s in wakeSamples) [for (final x in s) x],
       ],
+    if (adaptiveSamples.isNotEmpty)
+      'adaptiveSamples': [
+        for (final s in adaptiveSamples) [for (final x in s) x],
+      ],
     if (selfBaseline != null) 'selfBaseline': selfBaseline,
     'sensitivity': sensitivity.name,
     'updatedAt': updatedAt.toIso8601String(),
@@ -386,14 +439,63 @@ class OwnerVoiceprintProfile {
     final chat = read(raw['chatSamples']) ?? read(raw['samples']);
     if (chat == null || chat.isEmpty) return null;
     final wake = read(raw['wakeSamples']) ?? const <Float32List>[];
+    final adaptive = read(raw['adaptiveSamples']) ?? const <Float32List>[];
     final updated = raw['updatedAt'] is String ? DateTime.tryParse(raw['updatedAt'] as String) : null;
     final tier = VoiceprintSensitivity.values.asNameMap()[raw['sensitivity']] ?? VoiceprintSensitivity.balanced;
     return OwnerVoiceprintProfile(
       dim: dim,
       chatSamples: chat,
       wakeSamples: wake,
+      adaptiveSamples: adaptive,
       updatedAt: updated ?? DateTime.now(),
       sensitivity: tier,
+    );
+  }
+
+  /// 追加一条多场景日常样本（不覆盖已有样本，超过 [maxChat] 时淘汰最早的）。
+  OwnerVoiceprintProfile withAppendedChatSample(
+    Float32List sample, {
+    int maxChat = 12,
+    VoiceprintSensitivity? sensitivity,
+  }) {
+    final norm = l2Normalize(sample);
+    final nextChat = [...chatSamples, norm];
+    if (nextChat.length > maxChat) {
+      nextChat.removeRange(0, nextChat.length - maxChat);
+    }
+    return OwnerVoiceprintProfile(
+      dim: dim,
+      chatSamples: nextChat,
+      wakeSamples: wakeSamples,
+      adaptiveSamples: adaptiveSamples,
+      updatedAt: DateTime.now(),
+      sensitivity: sensitivity ?? this.sensitivity,
+    );
+  }
+
+  /// 通话中自动学到一条高置信样本：若与已有样本过于接近（> [dedupThreshold]）则返回 null 跳过。
+  OwnerVoiceprintProfile? withAdaptiveSample(
+    Float32List sample, {
+    int maxAdaptive = 10,
+    double dedupThreshold = 0.96,
+  }) {
+    if (sample.length != dim) return null;
+    final norm = l2Normalize(sample);
+    if (_isSilent(norm)) return null;
+    for (final existing in [...chatSamples, ...adaptiveSamples]) {
+      if (cosineSimilarity(norm, existing) > dedupThreshold) return null;
+    }
+    final nextAdaptive = [...adaptiveSamples, norm];
+    if (nextAdaptive.length > maxAdaptive) {
+      nextAdaptive.removeRange(0, nextAdaptive.length - maxAdaptive);
+    }
+    return OwnerVoiceprintProfile(
+      dim: dim,
+      chatSamples: chatSamples,
+      wakeSamples: wakeSamples,
+      adaptiveSamples: nextAdaptive,
+      updatedAt: DateTime.now(),
+      sensitivity: sensitivity,
     );
   }
 }

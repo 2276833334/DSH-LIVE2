@@ -40,6 +40,8 @@ export const PROVIDERS = Object.freeze({
   }),
 })
 
+const SIWC_PROVIDER = 'openai-siwc'
+
 /** Owner scope of pi-ai's credential records (`credentialKey('llm-pi-ai', id)`). */
 const RECORD_SCOPE = 'llm-pi-ai'
 /** Settings namespace (loader entry id) of the llm-pi-ai adapter in the base bundle. */
@@ -238,6 +240,7 @@ export class AuthBridge {
   #probePort
   #settingsNs
   #fetch
+  #siwc
   #usageFlight = new Map()
   #usageLast = new Map()
   #attempts = new Map()
@@ -254,6 +257,7 @@ export class AuthBridge {
     probePort = portIsFree,
     settingsNs = SETTINGS_NS,
     fetch = globalThis.fetch,
+    siwc = () => undefined,
   }) {
     this.#get = get
     this.#log = log
@@ -263,6 +267,7 @@ export class AuthBridge {
     this.#probePort = probePort
     this.#settingsNs = settingsNs
     this.#fetch = fetch
+    this.#siwc = siwc
   }
 
   // ── Remote methods ──────────────────────────────────────────────────────
@@ -275,7 +280,8 @@ export class AuthBridge {
    * or credential writes are performed by this query.
    */
   async usage(provider) {
-    this.#spec(provider)
+    const spec = this.#spec(provider)
+    if (spec.siwc) return { provider, status: 'unsupported', windows: [] }
     const result = (status, reason) => ({ provider, status, windows: [], ...(reason ? { reason } : {}) })
     try {
       const credentials = this.#get('credentials')
@@ -370,7 +376,7 @@ export class AuthBridge {
     }
   }
 
-  /** `appAuth/list`: both subscriptions, signed in or not. */
+  /** `appAuth/list`: available subscription channels, signed in or not. */
   async list() {
     const credentials = this.#get('credentials')
     const providers = []
@@ -398,12 +404,31 @@ export class AuthBridge {
       }
       providers.push(entry)
     }
+    const siwc = this.#siwc()
+    if (siwc) {
+      const status = await siwc.oauth.status().catch((error) => ({
+        signedIn: false,
+        signOutPending: error?.code === 'siwc_store_failed',
+      }))
+      const account = status.account?.email
+      providers.push({
+        id: SIWC_PROVIDER,
+        signedIn: status.signedIn,
+        planEnabled: status.planEnabled === true,
+        ...(account ? { account } : {}),
+        ...(status.reconnectAvailable === true ? { reconnectAvailable: true } : {}),
+        ...(status.signOutPending === true ? { signOutPending: true } : {}),
+      })
+    }
     return { providers }
   }
 
   /** `appAuth/begin`: starts a sign-in and returns its id at once; progress is polled. */
-  async begin(provider) {
+  async begin(provider, newAccount) {
     const spec = this.#spec(provider)
+    if (newAccount === true && !spec.siwc) {
+      throw new this.#RemoteError('app-auth/unknown-provider', '不支持这个登录方式', {})
+    }
     this.#prune()
     // Tapping "sign in" again replaces the attempt in flight (DSH runs one per key).
     const previous = this.#liveByProvider.get(provider)
@@ -420,7 +445,7 @@ export class AuthBridge {
       this.#abort(attempt)
     }, this.#ttlMs)
     attempt.timer.unref?.()
-    attempt.done = this.#run(attempt, spec, previous !== undefined)
+    attempt.done = this.#run(attempt, spec, previous !== undefined, newAccount === true)
     return { attemptId: attempt.id }
   }
 
@@ -460,12 +485,26 @@ export class AuthBridge {
 
   /** `appAuth/signOut`: removes the route (when the bridge owns it) and deletes the grant. */
   async signOut(provider) {
-    this.#spec(provider)
+    const spec = this.#spec(provider)
     const live = this.#liveByProvider.get(provider)
     if (live !== undefined) {
       live.cancelRequested = true
       this.#abort(live)
-      await settleWithin(live.done, 5000)
+      if (!spec.siwc) await settleWithin(live.done, 5000)
+    }
+    if (spec.siwc) {
+      // Block new token requests and stop existing streams before waiting on remote revocation.
+      const signOut = spec.siwc.oauth.signOut()
+      spec.siwc.invalidate()
+      try {
+        await signOut
+      } catch (error) {
+        if (error?.code === 'siwc_revocation_unconfirmed') {
+          throw new this.#RemoteError('app-auth/revocation-unconfirmed', '已退出本机。请在 ChatGPT 设置中检查应用授权', {})
+        }
+        throw new this.#RemoteError('app-auth/sign-out-failed', ERRORS.signOut, {})
+      }
+      return {}
     }
     try {
       await this.#serialized(async () => {
@@ -487,145 +526,10 @@ export class AuthBridge {
     return {}
   }
 
-  /**
-   * `appAuth/judgeVoiceTurn`: fast DeepSeek Flash classification for voice call
-   * slow-channel turn gating using the signed-in account token or host API key.
-   */
-  async judgeVoiceTurn(payload) {
-    if (!isObject(payload) || typeof payload.system !== 'string' || typeof payload.user !== 'string') {
-      return { ok: false, reason: 'invalid_payload' }
-    }
-    const system = payload.system.trim()
-    const user = payload.user.trim()
-    if (!system || !user || system.length > 4000 || user.length > 8000) {
-      return { ok: false, reason: 'invalid_payload' }
-    }
-    const rawTimeout = typeof payload.timeoutMs === 'number' && Number.isFinite(payload.timeoutMs)
-      ? Math.trunc(payload.timeoutMs)
-      : 2200
-    const timeoutMs = Math.max(500, Math.min(5000, rawTimeout))
-    const rawMaxTokens = typeof payload.maxTokens === 'number' && Number.isFinite(payload.maxTokens)
-      ? Math.trunc(payload.maxTokens)
-      : 96
-    const maxTokens = Math.max(24, Math.min(400, rawMaxTokens))
-
-    const validSecret = (value) => typeof value === 'string' && value.trim().length > 0 && !/[\x00-\x20\x7f-\uffff]/.test(value)
-
-    let route
-    let endpoint
-    let headers
-    let secret
-
-    try {
-      const account = this.#get('deepseekAccount')
-      let origin = 'https://api.deepseek.com'
-      if (typeof account?.inferenceOrigin === 'string' && account.inferenceOrigin.trim()) {
-        try {
-          const parsed = new URL(account.inferenceOrigin.trim())
-          if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password &&
-              parsed.pathname === '/' && !parsed.search && !parsed.hash) {
-            origin = parsed.origin
-          }
-        } catch {
-          // Keep default official origin.
-        }
-      }
-      const accountEndpoint = new URL('/anthropic/v1/messages', origin).href
-      const token = await account?.resolveToken?.(accountEndpoint)
-      if (validSecret(token)) {
-        route = 'account'
-        endpoint = accountEndpoint
-        secret = token
-        headers = {
-          'x-dsh-auth-token': token,
-          'anthropic-version': '2023-06-01',
-          'content-type': 'application/json',
-        }
-      }
-    } catch {
-      // Fall through to host API key.
-    }
-
-    if (!secret) {
-      try {
-        const credentials = this.#get('credentials')
-        const hit = await credentials?.resolve?.('DEEPSEEK_API_KEY')
-        const key = hit?.value
-        if (validSecret(key)) {
-          route = 'api-key'
-          endpoint = 'https://api.deepseek.com/anthropic/v1/messages'
-          secret = key
-          headers = {
-            'x-api-key': key,
-            'anthropic-version': '2023-06-01',
-            'content-type': 'application/json',
-          }
-        }
-      } catch {
-        // No host API key.
-      }
-    }
-
-    if (!secret) return { ok: false, reason: 'no_credential' }
-
-    try {
-      const response = await this.#fetch(endpoint, {
-        method: 'POST',
-        headers,
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-        body: JSON.stringify({
-          model: 'deepseek-flash',
-          max_tokens: maxTokens,
-          temperature: 0,
-          thinking: { type: 'disabled' },
-          system,
-          messages: [{ role: 'user', content: user }],
-        }),
-      })
-      if (!response.ok) {
-        response.body?.cancel?.().catch(() => {})
-        return { ok: false, reason: `http_${response.status}` }
-      }
-      if (!response.body) return { ok: false, reason: 'invalid_response' }
-      const reader = response.body.getReader()
-      const chunks = []
-      let size = 0
-      try {
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          size += value.byteLength
-          if (size > 65536) {
-            await reader.cancel()
-            return { ok: false, reason: 'invalid_response' }
-          }
-          chunks.push(value)
-        }
-      } finally {
-        reader.releaseLock()
-      }
-      let data
-      try {
-        data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      } catch {
-        return { ok: false, reason: 'invalid_response' }
-      }
-      const blocks = Array.isArray(data?.content) ? data.content : []
-      const text = blocks
-        .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-        .map((b) => b.text)
-        .join(' ')
-        .trim()
-        .slice(0, 1200)
-      if (!text || text.includes(secret)) return { ok: false, reason: 'invalid_response' }
-      return { ok: true, text, route }
-    } catch (error) {
-      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-        return { ok: false, reason: 'timeout' }
-      }
-      return { ok: false, reason: 'network' }
-    }
+  /** A detached LLM owner no longer accepts an uncommitted OpenAI sign-in. */
+  withdrawOpenAiAttempt() {
+    const attempt = this.#liveByProvider.get(SIWC_PROVIDER)
+    if (attempt) this.cancel(attempt.id)
   }
 
   /** Withdraws every attempt (plugin unload). */
@@ -639,8 +543,9 @@ export class AuthBridge {
 
   // ── one attempt ─────────────────────────────────────────────────────────
 
-  async #run(attempt, spec, replaced) {
+  async #run(attempt, spec, replaced, newAccount) {
     const { provider } = attempt
+    if (spec.siwc) return this.#runSiwc(attempt, spec.siwc, newAccount)
     const key = recordKeyFor(provider)
     try {
       const authorization = this.#get('authorization')
@@ -682,6 +587,24 @@ export class AuthBridge {
         this.#log(`${provider}: sign-in failed: ${redact(causes(error).map((e) => `${e?.name ?? ''}${e?.code ? `[${e.code}]` : ''}: ${e?.message ?? e}`).join(' <- '))}`)
         this.#finish(attempt, 'failed', describeFailure(error))
       }
+    }
+  }
+
+  async #runSiwc(attempt, siwc, newAccount) {
+    try {
+      await siwc.oauth.signIn({
+        newAccount,
+        signal: attempt.controller.signal,
+        notify: (url) => this.#onNotice(attempt, { url }),
+      })
+      siwc.invalidate()
+      // A returned authorization has already committed. Late cancellation did not undo it.
+      this.#finish(attempt, 'done')
+    } catch (error) {
+      if (attempt.controller.signal.aborted) this.#finishWithdrawn(attempt)
+      else this.#finish(attempt, 'failed', error?.code === 'siwc_access_denied' ? ERRORS.denied
+        : error?.code === 'siwc_network' ? ERRORS.network
+          : error?.code === 'siwc_sign_out_incomplete' ? ERRORS.signOut : ERRORS.generic)
     }
   }
 
@@ -780,6 +703,10 @@ export class AuthBridge {
   }
 
   #spec(provider) {
+    if (provider === SIWC_PROVIDER) {
+      const siwc = this.#siwc()
+      if (siwc) return { siwc }
+    }
     const spec = typeof provider === 'string' && Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider] : undefined
     if (spec === undefined) throw new this.#RemoteError('app-auth/unknown-provider', '不支持这个登录方式', {})
     return spec

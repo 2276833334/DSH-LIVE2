@@ -436,7 +436,7 @@ class VoiceCallSession {
   /// 「声纹 + 大耳朵复核」那条路。
   Future<void> _writeKeywords(String dir) async {
     final wakes = _call.tuning.wakeWords;
-    final buffer = StringBuffer(compileKeywords(wakes));
+    final buffer = StringBuffer(compileKeywords(wakes, threshold: 0.20));
     buffer.write(compileKeywords(stopKeywords.map((k) => k.text)));
     final file = File('$dir/keywords.txt');
     await file.writeAsString(buffer.toString(), flush: true);
